@@ -1,0 +1,14 @@
+{
+  "name": "mybit",
+  "owner": {
+    "name": "mybit-money"
+  },
+  "description": "mybit agent skills, as an installable plugin for Claude Code and Codex.",
+  "plugins": [
+    {
+      "name": "mybit-skills",
+      "source": "./",
+      "description": "Code review loop, release notes and next-intl localization for Next.js + Mantine + Firebase projects."
+    }
+  ]
+}
