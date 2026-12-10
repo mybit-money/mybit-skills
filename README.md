@@ -32,7 +32,7 @@ The plugin has no version, so an installed copy follows the latest commit once y
 ```bash
 # Claude Code — then restart the session
 claude plugin marketplace update mybit
-claude plugin update mybit-skills@mybit
+claude plugin update mybit-skills@mybit   # --scope project if a repo enables it in .claude/settings.json
 
 # Codex
 codex plugin marketplace upgrade mybit
