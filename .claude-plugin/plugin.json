@@ -1,16 +1,14 @@
 {
   "name": "mybit-skills",
-  "description": "Code review loop, release notes and next-intl localization for Next.js + Mantine + Firebase projects.",
+  "description": "Code review loop for Next.js + Mantine + Firebase projects.",
   "author": {
     "name": "mybit-money"
   },
   "repository": "https://github.com/mybit-money/mybit-skills",
   "license": "MIT",
   "skills": [
-    "./skills/review",
-    "./skills/review-fix",
-    "./skills/review-fix-auto",
-    "./skills/localizing-with-next-intl",
-    "./skills/release-notes"
+    "./skills/mybit-dev/review",
+    "./skills/mybit-dev/review-fix",
+    "./skills/mybit-dev/review-fix-auto"
   ]
 }

@@ -8,7 +8,7 @@
     {
       "name": "mybit-skills",
       "source": "./",
-      "description": "Code review loop, release notes and next-intl localization for Next.js + Mantine + Firebase projects."
+      "description": "Code review loop for Next.js + Mantine + Firebase projects."
     }
   ]
 }

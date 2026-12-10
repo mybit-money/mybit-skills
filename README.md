@@ -7,8 +7,6 @@ Agent skills for mybit projects (Next.js + Mantine + Firebase), packaged as one 
 | `review` | Reviews a branch or commit range into `CODE-REVIEW.md` |
 | `review-fix` | Validates and closes open items in `CODE-REVIEW.md` |
 | `review-fix-auto` | Closes every open section of `CODE-REVIEW.md` in one unattended run |
-| `release-notes` | Collects changes and metrics for a period into `RELEASE-NOTES.md` |
-| `localizing-with-next-intl` | next-intl decisions and pitfalls for App Router apps |
 
 ## Install
 
@@ -24,9 +22,22 @@ codex plugin marketplace add mybit-money/mybit-skills
 codex plugin add mybit-skills@mybit
 
 # Other agents (copies editable files into your project)
-npx skills@latest add mybit-money/mybit-skills
+npx skills@latest add mybit-money/mybit-skills --skill review --skill review-fix --skill review-fix-auto
 ```
+
+## Extra skills
+
+`skills/extra/` holds public skills that are not part of the plugin. They are tied to how mybit projects are built and may not fit yours. Install one by name:
+
+```bash
+npx skills@latest add mybit-money/mybit-skills --skill localizing-with-next-intl
+```
+
+| Skill | What it does |
+| --- | --- |
+| `localizing-with-next-intl` | next-intl decisions and pitfalls for App Router apps on Firebase App Hosting |
 
 ## Layout
 
-Each skill lives in `skills/<name>/`. Only the skills listed in `.claude-plugin/plugin.json` ship in the plugin, so every new skill needs an entry there.
+- `skills/mybit-dev/` — skills shipped in the plugin. Each needs an entry in `.claude-plugin/plugin.json`.
+- `skills/extra/` — public, not in the plugin.
