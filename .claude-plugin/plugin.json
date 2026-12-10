@@ -7,10 +7,10 @@
   "repository": "https://github.com/mybit-money/mybit-skills",
   "license": "MIT",
   "skills": [
-    "./skills/engineering/review",
-    "./skills/engineering/review-fix",
-    "./skills/engineering/review-fix-auto",
-    "./skills/engineering/localizing-with-next-intl",
-    "./skills/productivity/release-notes"
+    "./skills/review",
+    "./skills/review-fix",
+    "./skills/review-fix-auto",
+    "./skills/localizing-with-next-intl",
+    "./skills/release-notes"
   ]
 }

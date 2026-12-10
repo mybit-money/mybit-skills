@@ -29,4 +29,4 @@ npx skills@latest add mybit-money/mybit-skills
 
 ## Layout
 
-Skills live in bucket folders under `skills/`. Only the skills listed in `.claude-plugin/plugin.json` ship in the plugin, so every new skill needs an entry there.
+Each skill lives in `skills/<name>/`. Only the skills listed in `.claude-plugin/plugin.json` ship in the plugin, so every new skill needs an entry there.
