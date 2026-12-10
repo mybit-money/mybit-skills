@@ -25,6 +25,22 @@ codex plugin add mybit-skills@mybit
 npx skills@latest add mybit-money/mybit-skills --skill review --skill review-fix --skill review-fix-auto
 ```
 
+## Updating
+
+The plugin has no version, so an installed copy follows the latest commit once you refresh the catalog:
+
+```bash
+# Claude Code — then restart the session
+claude plugin marketplace update mybit
+claude plugin update mybit-skills@mybit
+
+# Codex
+codex plugin marketplace upgrade mybit
+
+# npx skills
+npx skills update
+```
+
 ## Extra skills
 
 `skills/extra/` holds public skills that are not part of the plugin. They are tied to how mybit projects are built and may not fit yours. Install one by name:
