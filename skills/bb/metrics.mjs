@@ -1,0 +1,184 @@
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const counters = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningOutputTokens'];
+const dimensions = ['correctness', 'spec', 'standards', 'lean', 'security', 'performance', 'ui', 'tests'];
+const verdicts = ['confirmed', 'false-positive', 'duplicate', 'needs-evidence', 'owner-decision'];
+const integer = n => Number.isSafeInteger(n) && n >= 0;
+const fields = (keys, fn) => Object.fromEntries(keys.map(key => [key, fn(key)]));
+
+function snapshot(usage) {
+  return fields(counters, key => {
+    const n = usage?.[key] ?? (key === 'cachedInputTokens' ? usage?.cacheReadInputTokens : null);
+    return integer(n) ? n : null;
+  });
+}
+
+const pageSize = 200;
+function readPage(thread, after) {
+  const args = ['thread', 'log', thread, '--json', '--limit', String(pageSize), '--after-seq', String(after)];
+  // On Windows bb.cmd forwards to the Node entry point. Avoid shell argument expansion.
+  const windows = process.platform === 'win32';
+  return JSON.parse(execFileSync(windows ? process.execPath : 'bb',
+    windows ? [process.env.BB_CLI, ...args] : args,
+    { encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 30000,
+      stdio: ['ignore', 'pipe', 'ignore'] }));
+}
+
+// Keep only lifecycle markers, counters and execution settings. Never persist raw logs.
+export function readEvents(thread, pageFor = readPage) {
+  const events = [];
+  let after = 0;
+  while (true) {
+    const page = pageFor(thread, after);
+    for (const event of page) {
+      if (event.threadId !== thread || event.seq <= after) throw Error('Invalid bb log sequence');
+      after = event.seq;
+      if (['client/turn/requested', 'turn/started', 'turn/completed', 'thread/tokenUsage/updated'].includes(event.type)) {
+        const { providerThreadId, status, execution, tokenUsage } = event.data ?? {};
+        events.push({ type: event.type, turn: event.scope?.turnId, at: event.createdAt,
+          session: providerThreadId, status, model: execution?.model, reasoning: execution?.reasoningLevel,
+          total: tokenUsage && snapshot(tokenUsage.total) });
+      }
+    }
+    if (page.length < pageSize) return events;
+  }
+}
+
+// "last" is a single model call. Subtract the previous turn's final cumulative snapshot.
+export function measure(events, previous = []) {
+  const starts = events.filter(e => e.type === 'turn/started');
+  const start = starts.at(-1);
+  if (!start?.turn) return null;
+  const end = events.findLast(e => e.type === 'turn/completed' && e.turn === start.turn);
+  if (!end || !integer(start.at) || !integer(end.at) || end.at < start.at) return null;
+  const request = events.slice(0, events.indexOf(start)).findLast(e => e.type === 'client/turn/requested');
+  const usage = turn => events.findLast(e => e.type === 'thread/tokenUsage/updated' && e.turn === turn);
+  const last = usage(start.turn);
+  const before = starts.at(-2);
+  const base = before && (usage(before.turn) ?? previous.find(r => r.turn === before.turn));
+  const session = last?.session ?? start.session;
+  const total = snapshot(last?.total);
+  const reset = before && (!base || base.session !== session ||
+    counters.some(k => integer(base.total?.[k]) && integer(total[k]) && total[k] < base.total[k]));
+  const tokens = fields(counters, k => {
+    const baseline = before ? base?.total?.[k] : 0;
+    return !reset && integer(baseline) && integer(total[k]) ? total[k] - baseline : null;
+  });
+  return { turn: start.turn, session, status: end.status, start: start.at, end: end.at,
+    model: request?.model, reasoning: request?.reasoning, tokens, total };
+}
+
+function stats(rows) {
+  const sum = key => rows.every(r => integer(r.tokens[key]))
+    ? rows.reduce((acc, r) => acc + r.tokens[key], 0) : null;
+  const tokens = fields(counters, sum);
+  const wallMs = Math.max(...rows.map(r => r.end)) - Math.min(...rows.map(r => r.start));
+  const agentMs = rows.reduce((acc, r) => acc + r.end - r.start, 0);
+  const cacheHitPct = tokens.inputTokens && tokens.cachedInputTokens !== null
+    ? Math.round(1000 * tokens.cachedInputTokens / tokens.inputTokens) / 10 : null;
+  return { wallMs, agentMs, ...tokens, cacheHitPct, missingUsage: rows.filter(r => r.tokens.totalTokens === null).length };
+}
+
+export function summarize(records) {
+  const turns = new Map(), findings = new Map();
+  for (const row of records) {
+    if (row.type === 'findings') findings.set(row.round, row.counts);
+    else turns.set(row.thread + '/' + row.turn, row);
+  }
+  const rows = [...turns.values()];
+  if (!rows.length) return { total: null, stages: [], checks: [] };
+  const stages = [], checks = [];
+  for (const group of Object.values(Object.groupBy(rows, r => r.stage + '/' + r.round))) {
+    const { stage, round } = group[0];
+    stages.push({ stage, round, ...stats(group) });
+    const byRole = Object.groupBy(group, r => r.role);
+    for (const [role, tasks] of Object.entries(byRole)) {
+      const models = [...new Set(tasks.map(r => [r.provider, r.model, r.reasoning].join('/')))];
+      const results = stage === 'review' && findings.get(round)?.[role];
+      checks.push({ stage, round, role, models, ...stats(tasks), findings: results || null });
+    }
+  }
+  return { total: stats(rows), stages, checks };
+}
+
+function countsByRole(findings) {
+  return fields(Object.keys(findings), role => {
+    const list = findings[role];
+    if (!dimensions.includes(role) || !Array.isArray(list) || list.some(v => !verdicts.includes(v))) {
+      throw Error('Invalid validator results');
+    }
+    return { found: list.length, ...fields(verdicts, v => list.filter(x => x === v).length) };
+  });
+}
+
+function label(value) {
+  if (typeof value !== 'string' || !/^[a-zA-Z0-9._:/-]{1,128}$/.test(value)) throw Error('Invalid label');
+  return value;
+}
+
+export function collect(input, { load = readEvents, home = homedir(), env = process.env } = {}) {
+  if (input.enabled === false) return { disabled: true };
+  const { run, tasks = [], findings, round, save_history = false } = input;
+  const parent = env.BB_THREAD_ID;
+  if (!/^thr_[a-zA-Z0-9_-]+$/.test(parent) || !integer(run) || typeof save_history !== 'boolean') {
+    throw Error('Invalid coordinator, run or history setting');
+  }
+  const file = join(home, '.bb', 'thread-storage', parent, 'review-metrics', run + '.jsonl');
+  const records = save_history
+    ? (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(s => JSON.parse(s)) : [])
+    : [...(input.records ?? [])];
+  const added = [], unavailable = [];
+  const append = data => {
+    const row = { version: 1, project: env.BB_PROJECT_ID, parent, run, ...data };
+    if (save_history) {
+      mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      appendFileSync(file, JSON.stringify(row) + '\n', { mode: 0o600 });
+    }
+    records.push(row);
+    added.push(row);
+  };
+  for (const task of tasks) {
+    const { thread, stage, round, role } = task;
+    if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) ||
+        !['implementation', 'review', 'fix'].includes(stage) ||
+        ![...dimensions, 'worker', 'reviewer', 'validator'].includes(role)) throw Error('Invalid task');
+    try {
+      const previous = records.filter(r => r.thread === thread);
+      const sample = measure(load(thread), previous);
+      if (!sample) { unavailable.push({ thread, role, reason: 'no completed turn' }); continue; }
+      if (previous.some(r => r.turn === sample.turn)) continue;
+      append({ type: 'turn', stage, round, role, thread, ...sample, provider: label(task.provider),
+        model: label(sample.model ?? task.model), reasoning: label(sample.reasoning ?? task.reasoning) });
+    } catch (error) {
+      // Errors from bb may contain raw log content. Expose only the code.
+      unavailable.push({ thread, role, reason: error.code ?? 'measurement unavailable' });
+    }
+  }
+  if (findings) {
+    if (!integer(round)) throw Error('Missing validator round');
+    const counts = countsByRole(findings);
+    const prev = records.findLast(r => r.type === 'findings' && r.round === round);
+    if (JSON.stringify(prev?.counts) !== JSON.stringify(counts)) append({ type: 'findings', round, counts });
+  }
+  const result = { added, unavailable, history: save_history && records.length ? file : null };
+  if (input.report) {
+    const { total, stages, checks } = summarize(records);
+    if (input.show_summary !== false) Object.assign(result, { total, stages, elapsedMs: Date.now() - run });
+    if (input.show_breakdown !== false) result.checks = checks;
+  }
+  return result;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const input = JSON.parse(readFileSync(0, 'utf8').replace(/^\uFEFF/, ''));
+    console.log(JSON.stringify(collect(input)));
+  } catch (error) {
+    console.error('Metrics unavailable:', error.code ?? (error instanceof SyntaxError ? 'invalid JSON' : error.message));
+    process.exitCode = 1;
+  }
+}
