@@ -1,7 +1,13 @@
-defaults: {provider: codex, model: gpt-6.3-astra, reasoning: medium}
-worker: {reasoning: high}
-reviewer: {reasoning: xhigh}
-validator: {reasoning: xhigh}
+defaults:
+  provider: codex
+  model: gpt-6.3-astra
+  reasoning: medium
+worker:
+  reasoning: high
+reviewer:
+  reasoning: xhigh
+validator:
+  reasoning: xhigh
 dimensions:
   correctness: {reasoning: xhigh}
   spec: {reasoning: high}
