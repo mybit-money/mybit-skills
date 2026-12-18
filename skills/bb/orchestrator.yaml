@@ -19,3 +19,9 @@ dimensions:
   tests: {reasoning: high}
 max_parallel: 3
 max_fix_rounds: 3
+metrics:
+  enabled: true
+  show_summary: true
+  show_breakdown: true
+  save_history: true
+  publish_to_pr: false

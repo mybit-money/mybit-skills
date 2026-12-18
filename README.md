@@ -83,6 +83,25 @@ dimensions:
 max_parallel: 2
 ```
 
+### Статистика ревью
+
+По умолчанию координатор собирает время, токены и долю кеша по ходам дочерних агентов, а по направлениям ещё и результаты независимой проверки находок. В чате видны стадии, раунды и отдельные проверки. Расход самого координатора в сумму токенов не входит. Время параллельных проверок учитывается отдельно от суммы длительностей. При неполных данных о расходе выводится `N/A`.
+
+Для [сбора статистики](skills/bb/metrics.md) нужен Node.js 22+ и доступ к локальному журналу bb. История каждого запуска лежит вне git в `~/.bb/thread-storage/<координатор>/review-metrics/<run>.jsonl`. Там сохраняются параметры ролей, идентификаторы, время, счётчики и количество вердиктов. Тексты проверок и команд не сохраняются. По умолчанию метрики остаются локальными.
+
+В `.bb/orchestrator.yaml` можно переопределить любой из параметров.
+
+```yaml
+metrics:
+  enabled: true
+  show_summary: true
+  show_breakdown: true
+  save_history: true
+  publish_to_pr: false
+```
+
+Проверка расчётов — `node --test skills/bb/metrics.test.mjs`.
+
 ## Install
 
 The marketplace commands below install the published branch. For this draft, keep the full plugin tree together. The bb skills read sibling files under `skills/mybit-dev/shared/`, so copying one skill folder alone is insufficient.
