@@ -7,8 +7,12 @@
   "repository": "https://github.com/mybit-money/mybit-skills",
   "license": "MIT",
   "skills": [
-    "./skills/mybit-dev/review",
-    "./skills/mybit-dev/review-fix",
-    "./skills/mybit-dev/review-fix-auto"
+    "./skills/mybit-dev/bb-review-to-file",
+    "./skills/mybit-dev/bb-review-to-gh",
+    "./skills/mybit-dev/bb-review-fix",
+    "./skills/mybit-dev/bb-review-fix-auto",
+    "./skills/mybit-dev/old-review",
+    "./skills/mybit-dev/old-review-fix",
+    "./skills/mybit-dev/old-review-fix-auto"
   ]
 }
