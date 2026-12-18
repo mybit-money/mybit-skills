@@ -17,7 +17,14 @@ Agent skills for mybit projects (Next.js + Mantine + Firebase), packaged as one 
 
 ## Параллельное ревью в bb
 
-Передай [промпт координатора](prompts/bb-openspec.md) отдельному треду в `mybit-home`. В начале промпта можно задать provider, model и reasoning для каждой роли и направления. Для черновика используется локальная папка скилов из соседнего клона. Установленный плагин обновлять не требуется.
+В треде bb из `mybit-home` доступны два сценария после подключения пользовательских скилов.
+
+| Команда | Граница работы |
+| --- | --- |
+| [`/bb-orchestrate`](skills/bb/bb-orchestrate/SKILL.md) | Одна группа OpenSpec или исправления в существующих PR, включая повторные раунды проверки |
+| [`/bb-review`](skills/bb/bb-review/SKILL.md) | Один параллельный раунд без исправлений. По умолчанию отчёт в чат |
+
+См. [примеры запуска](prompts/bb-openspec.md), [настройки моделей](skills/bb/orchestrator.yaml) и [правила запуска тредов](skills/bb/coordination.md).
 
 1. Координатор фиксирует версии и [основания решений](skills/mybit-dev/shared/intent.md), выбирает применимые направления и создаёт независимые треды с [единым форматом ответа](skills/mybit-dev/shared/dimension.md).
 2. [bb-review-validate](skills/mybit-dev/bb-review-validate/SKILL.md) сверяет покрытие, объединяет дубли и пытается опровергнуть каждую находку.
@@ -37,6 +44,29 @@ Agent skills for mybit projects (Next.js + Mantine + Firebase), packaged as one 
 Для точечной проверки вызови одно направление, например `mybit-skills:bb-review-lean <URL PR>`. Оно отвечает в чат без публикации. Прямой вызов `bb-review-to-gh` или `bb-review-to-file` сохраняет режим одного ревьюера.
 
 Для старого отчёта в общей ленте PR можно начать сразу с `mybit-skills:bb-review-fix <URL PR>`. Переносить его в файл не нужно.
+
+### Подключение пользовательских скилов bb
+
+В Windows из корня клона `mybit-skills` один раз создай ссылки для двух команд. Существующие регистрации с теми же именами сначала проверь через `bb skill list`.
+
+```powershell
+foreach ($name in 'bb-orchestrate', 'bb-review') {
+    $target = (Resolve-Path -LiteralPath "skills/bb/$name").Path
+    New-Item -ItemType Junction -Path "$HOME/.bb/skills/$name" -Target $target
+}
+bb skill list
+```
+
+Открой новый тред. Для этого варианта нужен локальный клон `mybit-skills` на той же машине и на ветке, содержащей скилы. bb загружает две точки входа. Они читают остальные инструкции из клона по абсолютным путям, поэтому не зависят от расположения кеша провайдера. Смена ветки меняет доступные инструкции. Обычный плагин Claude Code или Codex для запуска этих команд не требуется.
+
+По умолчанию клоны находятся рядом. При другой структуре укажи `skills_root` в `.bb/orchestrator.yaml` рабочего проекта. Можно переопределять отдельные поля, например оставить все значения из общей конфигурации, кроме модели Lean и числа параллельных проверок.
+
+```yaml
+skills_root: ../mybit-skills/skills/mybit-dev
+dimensions:
+  lean: {model: gpt-6.3-astra}
+max_parallel: 2
+```
 
 ## Install
 
@@ -82,5 +112,6 @@ npx skills@latest add mybit-money/mybit-skills --skill localizing-with-next-intl
 
 ## Layout
 
+- `skills/bb/` — native bb coordinators, settings and thread lifecycle rules.
 - `skills/mybit-dev/` — each public skill has an entry in `.claude-plugin/plugin.json`. Shared instructions live under `shared/`.
 - `skills/extra/` — public, not in the plugin.
