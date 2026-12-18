@@ -15,13 +15,26 @@ Agent skills for mybit projects (Next.js + Mantine + Firebase), packaged as one 
 
 Общие правила для новых скилов — [как искать замечания](skills/mybit-dev/shared/review.md), [как их разбирать](skills/mybit-dev/shared/receiving.md), [обсуждения GitHub](skills/mybit-dev/shared/github.md) и [формат файла](skills/mybit-dev/shared/file.md).
 
-### Пример одного раунда в bb
+## Параллельное ревью в bb
 
-1. **Reviewer** — `mybit-skills:bb-review-to-gh <URL PR>`. Проверь текущий head и опубликуй отчёт на русском. Код не меняй.
-2. **Worker** при `CHANGES_REQUESTED` — `mybit-skills:bb-review-fix-auto <URL PR>`. Проверь замечания, исправь подтверждённые, отправь изменения в ветку PR и ответь по каждому пункту. Оставь обсуждения открытыми.
-3. **Reviewer** при `READY_FOR_REVIEW` — `mybit-skills:bb-review-to-gh <URL PR>`. Проверь новый head и ответы, закрой подтверждённые обсуждения своего цикла и опубликуй итоги.
+Передай [промпт координатора](prompts/bb-openspec.md) отдельному треду в `mybit-home`. В начале промпта можно задать provider, model и reasoning для каждой роли и направления. Для черновика используется локальная папка скилов из соседнего клона. Установленный плагин обновлять не требуется.
 
-При `CLEAN` на актуальном SHA координатор завершает ревью без merge. При `NEEDS_OWNER` или `BLOCKED` он передаёт вопрос или причину остановки владельцу. Если остались замечания, повторяет шаги 2–3 в пределах лимита раундов.
+1. Координатор фиксирует версии и [основания решений](skills/mybit-dev/shared/intent.md), выбирает применимые направления и создаёт независимые треды с [единым форматом ответа](skills/mybit-dev/shared/dimension.md).
+2. [bb-review-validate](skills/mybit-dev/bb-review-validate/SKILL.md) сверяет покрытие, объединяет дубли и пытается опровергнуть каждую находку.
+3. Reviewer собирает один отчёт. При `required` координатор возвращает работу Worker в пределах поручения, затем организует перепроверку. `ask` требует решения владельца. `recommended` и `optional` сами по себе не запускают новый раунд.
+
+| Направление | Что проверяет |
+| --- | --- |
+| [bb-review-correctness](skills/mybit-dev/bb-review-correctness/SKILL.md) | Граничные случаи, регрессии, повторы |
+| [bb-review-spec](skills/mybit-dev/bb-review-spec/SKILL.md) | OpenSpec, объём этапа, совместимость PR |
+| [bb-review-standards](skills/mybit-dev/bb-review-standards/SKILL.md) | Правила проекта и границы ответственности |
+| [bb-review-lean](skills/mybit-dev/bb-review-lean/SKILL.md) | Польза упрощений и назначение абстракций на примере SigningProvider |
+| [bb-review-security](skills/mybit-dev/bb-review-security/SKILL.md) | Права, секреты, подписи и данные |
+| [bb-review-performance](skills/mybit-dev/bb-review-performance/SKILL.md) | Нагрузка, запросы и стоимость |
+| [bb-review-ui](skills/mybit-dev/bb-review-ui/SKILL.md) | Поведение интерфейса и доступность |
+| [bb-review-tests](skills/mybit-dev/bb-review-tests/SKILL.md) | Способность тестов обнаружить регрессию |
+
+Для точечной проверки вызови одно направление, например `mybit-skills:bb-review-lean <URL PR>`. Оно отвечает в чат без публикации. Прямой вызов `bb-review-to-gh` или `bb-review-to-file` сохраняет режим одного ревьюера.
 
 Для старого отчёта в общей ленте PR можно начать сразу с `mybit-skills:bb-review-fix <URL PR>`. Переносить его в файл не нужно.
 
