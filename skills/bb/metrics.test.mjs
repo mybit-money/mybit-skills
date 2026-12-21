@@ -6,6 +6,18 @@ import test from 'node:test';
 import { collect, measure, readEvents, summarize } from './metrics.mjs';
 
 const env = { BB_THREAD_ID: 'thr_parent', BB_PROJECT_ID: 'proj_test' };
+
+test('run snapshot is retained once and never counted as a turn', () => {
+  const input = { run: 42, start: true, report: true };
+  const start = collect({ ...input, entrypoint: join(import.meta.dirname, 'bb-review', 'SKILL.md') }, { env });
+  assert.equal(start.total, null);
+  assert.match(start.skills.entrySha256, /^[a-f0-9]{64}$/);
+  assert.equal(start.skills.entrySha256, start.skills.local['bb-review']);
+  const retry = collect({ ...input, records: start.added }, { env });
+  assert.deepEqual(retry.skills, start.skills);
+  assert.deepEqual(retry.added, []);
+  assert.equal(collect({ run: 42, report: true }, { env }).skills, null);
+});
 const task = { thread: 'thr_one', provider: 'codex', role: 'lean', round: 1, stage: 'review' };
 function turn(id, start, end, total, session = 'one') {
   return [

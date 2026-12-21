@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -87,7 +88,7 @@ export function summarize(records) {
   const turns = new Map(), findings = new Map();
   for (const row of records) {
     if (row.type === 'findings') findings.set(row.round, row.counts);
-    else turns.set(row.thread + '/' + row.turn, row);
+    else if (row.type !== 'skills') turns.set(row.thread + '/' + row.turn, row);
   }
   const rows = [...turns.values()];
   if (!rows.length) return { total: null, stages: [], checks: [] };
@@ -120,6 +121,25 @@ function label(value) {
   return value;
 }
 
+function skillsVersion(entrypoint) {
+  const git = (...args) => execFileSync('git', args, {
+    cwd: import.meta.dirname, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+  const hash = path => {
+    try { return createHash('sha256').update(readFileSync(path)).digest('hex'); }
+    catch { return null; }
+  };
+  const local = Object.fromEntries(['bb-review', 'bb-orchestrate'].map(name =>
+    [name, hash(join(import.meta.dirname, name, 'SKILL.md'))]));
+  const version = { branch: null, commit: null, dirty: null, local, entrySha256: entrypoint ? hash(entrypoint) : null };
+  try {
+    version.commit = git('rev-parse', 'HEAD');
+    version.branch = git('branch', '--show-current') || null;
+    version.dirty = !!git('status', '--porcelain', '--untracked-files=normal');
+  } catch { /* Missing Git metadata must not block token collection. */ }
+  return version;
+}
+
 export function collect(input, { load = readEvents, home = homedir(), env = process.env } = {}) {
   if (input.enabled === false) return { disabled: true };
   const { run, tasks = [], findings, round, save_history = false } = input;
@@ -141,6 +161,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     records.push(row);
     added.push(row);
   };
+  if (input.start && !records.length) append({ type: 'skills', skills: skillsVersion(input.entrypoint) });
   for (const task of tasks) {
     const { thread, stage, round, role } = task;
     if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) ||
@@ -166,6 +187,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
   }
   const result = { added, unavailable, history: save_history && records.length ? file : null };
   if (input.report) {
+    result.skills = records.find(r => r.type === 'skills')?.skills ?? null;
     const { total, stages, checks } = summarize(records);
     if (input.show_summary !== false) Object.assign(result, { total, stages, elapsedMs: Date.now() - run });
     if (input.show_breakdown !== false) result.checks = checks;
