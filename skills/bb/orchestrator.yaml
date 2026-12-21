@@ -25,3 +25,7 @@ metrics:
   show_breakdown: true
   save_history: true
   publish_to_pr: false
+artifacts:
+  enabled: false
+archive:
+  enabled: false
