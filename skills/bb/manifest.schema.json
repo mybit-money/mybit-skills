@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["version", "thread", "change", "created", "settings", "files", "verdict", "publication", "sync"],
+  "properties": {
+    "version": { "const": 2 },
+    "thread": { "type": "string", "pattern": "^thr_[a-zA-Z0-9_-]+$" },
+    "change": { "type": "string" },
+    "created": { "type": "string", "format": "date-time" },
+    "settings": {
+      "type": "object",
+      "required": ["measure", "history", "local", "sync"],
+      "additionalProperties": { "type": "boolean" }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "created", "kind"],
+        "properties": {
+          "path": { "type": "string", "pattern": "^[0-9]{14}_" },
+          "created": { "type": "string", "format": "date-time" },
+          "kind": { "enum": ["config", "state", "report", "worker", "reviewer", "validator", "findings", "resolutions", "metrics"] }
+        }
+      }
+    },
+    "ids": { "type": "object", "additionalProperties": { "type": "string" } },
+    "sync": { "enum": ["OFF", "PENDING", "FAILED", "SYNCED"] },
+    "verdict": { "type": "string" },
+    "publication": { "type": "string" }
+  }
+}

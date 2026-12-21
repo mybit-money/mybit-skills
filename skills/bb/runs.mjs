@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { configSnapshot } from './metrics.mjs';
 
 export function policy({ metrics = {}, artifacts = {}, archive = {} }) {
   const values = [metrics.enabled ?? true, metrics.save_history ?? true,
@@ -56,7 +57,15 @@ export function startRun(root, { config, thread, change, time = Date.now() }) {
 export function record(manifest, input, time = Date.now()) {
   const state = JSON.parse(readFileSync(manifest, 'utf8'));
   const { settings } = state;
+  if (!['metrics', 'report', 'worker', 'reviewer', 'validator', 'config', 'findings', 'resolutions', 'state'].includes(input.kind)) {
+    throw Error('Unknown artifact');
+  }
   if (input.kind === 'metrics' && !settings.history) return null;
+  const data = input.kind === 'config' ? configSnapshot(input.content) : input.content;
+  if (input.kind !== 'config' && !settings.history &&
+      /"(?:totalTokens|cachedInputTokens|inputTokens|outputTokens|reasoningOutputTokens|wallMs|agentMs|tokensPerRequired|metrics)"\s*:|\d+\s*(?:токен[а-я]*|tokens?\b)/iu.test(JSON.stringify(data))) {
+    throw Error('Remove metrics before saving');
+  }
   const { prefix, iso } = timestamp(time);
   const dir = dirname(manifest);
   let parent = dir;
@@ -67,7 +76,7 @@ export function record(manifest, input, time = Date.now()) {
   const { kind, thread, model, role, pr, base, head, status } = input;
   const markdown = ['report', 'worker', 'reviewer', 'validator'].includes(kind);
   const extension = markdown ? '.md' : kind === 'config' ? '.yaml' : '.json';
-  const content = markdown ? input.content : JSON.stringify(input.content, null, 2);
+  const content = markdown ? data : JSON.stringify(data, null, 2);
   const file = unique(parent, prefix + '_' + slug(kind === 'report' ? role : kind), extension, content);
   const path = relative(dir, file).split(sep).join('/');
   state.files.push({ path, created: iso, kind, thread, model, role, pr, base, head, status });

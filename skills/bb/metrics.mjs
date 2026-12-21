@@ -122,7 +122,7 @@ function label(value) {
   return value;
 }
 
-function configSnapshot(config) {
+export function configSnapshot(config) {
   if (!config) return null;
   const identifier = value => typeof value === 'string' && /^[a-zA-Z0-9._:/-]{1,128}$/.test(value) ? value : null;
   const execution = role => fields(['provider', 'model', 'reasoning'], key => identifier(role?.[key]));
