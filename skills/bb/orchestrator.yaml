@@ -29,3 +29,4 @@ artifacts:
   enabled: false
 archive:
   enabled: false
+  repo: null

@@ -5,7 +5,7 @@ export function reconcile(rounds, ids = {}) {
     for (const item of findings) {
       if (!item.key || !item.id) continue;
       if (/^R\d+$/.test(item.id)) {
-        if (!item.repo || !item.pr || !item.url) throw Error('Legacy ID requires PR and URL');
+        if (!item.repo || !item.pr || !(item.url || item.previousUrl)) throw Error('Legacy ID requires PR and URL');
         continue;
       }
       if (identities.has(item.key) && identities.get(item.key) !== item.id) throw Error('Conflicting ID');
@@ -24,7 +24,9 @@ export function reconcile(rounds, ids = {}) {
         throw Error('Invalid duplicate');
       }
       const id = identities.get(target) ?? keys.get(target).id ?? null;
-      return { ...row, id, ...(row.regressionOf ? { cause: link(row.regressionOf) } : {}) };
+      const legacy = row.id ?? original.id;
+      const reference = /^R\d+$/.test(legacy) ? { legacyId: legacy, url: row.url ?? original.url ?? original.previousUrl } : {};
+      return { ...row, ...reference, id, ...(row.regressionOf ? { cause: link(row.regressionOf) } : {}) };
     }
     const answered = new Set(resolutions.map(row => row.key));
     const missing = findings.filter(row => row.open && row.disposition === 'required' &&

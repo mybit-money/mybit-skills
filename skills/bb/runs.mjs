@@ -42,7 +42,7 @@ export function startRun(root, { config, thread, change, time = Date.now() }) {
   if (!settings.local) return null;
   if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread)) throw Error('Invalid thread');
   const { prefix, iso } = timestamp(time);
-  const stem = [prefix, slug(thread.slice(4)), slug(change)].join('_');
+  const stem = [prefix, slug(change), slug(thread.slice(4))].join('_');
   const runs = join(root, 'runs');
   mkdirSync(runs, { recursive: true, mode: 0o700 });
   const dir = unique(runs, stem, '');

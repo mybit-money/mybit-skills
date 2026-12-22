@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startRun, record, policy, checkpoint } from './runs.mjs';
-import { syncLocal } from './archive.mjs';
+import { reserve, syncLocal } from './archive.mjs';
 import { plan, statistics, experiment, notice, logSummary } from './review.mjs';
 
 test('notification and log summaries retain blockers and evidence without raw output', () => {
@@ -56,6 +56,24 @@ function workspace(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
+
+test('reserve uses distinct prefixes, resolves duplicates and keeps legacy URLs', t => {
+  const registry = join(workspace(t), 'ids.git');
+  execFileSync('git', ['init', '--bare', '-q', registry]);
+  execFileSync('git', ['--git-dir', registry, 'config', 'user.name', 'Local test']);
+  execFileSync('git', ['--git-dir', registry, 'config', 'user.email', 'local@example.invalid']);
+  const round = { run: 'run', stage: '3.13', round: 2, byKey: {}, publicationList: [{ key: 'one' }],
+    findings: [{ key: 'one', primary: 'CORR', verdict: 'confirmed' },
+      { key: 'duplicate', duplicateOf: 'one' },
+      { key: 'old', repo: 'app', pr: 1, id: 'R1', previousUrl: 'link' }] };
+  const first = reserve(registry, { sync: true }, round);
+  assert.equal(first.round.byKey.duplicate.id, 'CORR-0001');
+  assert.equal(first.round.publicationList[0].id, 'CORR-0001');
+  assert.equal(first.round.byKey.old.url, 'link');
+  assert.equal(reserve(registry, { sync: true }, round).commit, first.commit);
+  assert.equal(reserve(null, { sync: false }, round, registry).ids.one, 'LOCAL-CORR-0001');
+  assert.equal(reserve(null, { sync: true }, round).publication, 'PENDING');
+});
 
 test('estimates use supplied rates, count cache once and preserve unknown line counts', () => {
   const turn = { start: 0, end: 1, provider: 'codex', model: 'test', stage: 'fix',
@@ -111,7 +129,7 @@ test('all flag combinations, V1 and collisions without git', t => {
       assert.equal(existsSync(dir), false);
       continue;
     }
-    assert.match(start(), /19700101030000_long_123_test_02/);
+    assert.match(start(), /19700101030000_test_long_123_02/);
     const input = { kind: 'metrics', content: {}, stages: [{ start: 0, name: 'review-01' }] };
     assert.equal(!!record(manifest, input, 1), (mask & 3) === 3);
     const report = { ...input, kind: 'report', role: 'spec', content: 'ok' };
