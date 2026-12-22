@@ -1,5 +1,7 @@
 export function plan({ applicable, previous, changed = [], findings = [], contract, authorization, ui }) {
-  if (!previous || previous.baseChanged || !previous.ancestor || !previous.reliable) return [...new Set(applicable)];
+  if (previous?.baseChanged !== false || previous.ancestor !== true || previous.reliable !== true) {
+    return [...new Set(applicable)];
+  }
   const directions = new Set(changed);
   for (const finding of findings) {
     if (finding.open && finding.disposition === 'required' && !finding.duplicate) {
@@ -12,18 +14,52 @@ export function plan({ applicable, previous, changed = [], findings = [], contra
   return [...directions];
 }
 
-export function statistics(observations, turns, reads = []) {
-  const groups = Object.groupBy(observations, row => row.id ?? row.key);
+function estimate(turns, rates) {
+  if (!turns.length) return null;
+  let usd = 0;
+  const prices = new Map();
+  for (const { provider, model, tokens } of turns) {
+    const key = provider + '/' + model;
+    const rate = rates[key];
+    const { inputTokens, cachedInputTokens, outputTokens } = tokens;
+    if (provider !== 'codex' || !rate?.asOf || !rate.source ||
+        ![rate.input, rate.cached, rate.output].every(value => Number.isFinite(value) && value >= 0) ||
+        ![inputTokens, cachedInputTokens, outputTokens].every(value => Number.isSafeInteger(value) && value >= 0) ||
+        cachedInputTokens > inputTokens) return null;
+    prices.set(key, { asOf: rate.asOf, input: rate.input, cached: rate.cached, output: rate.output, source: rate.source });
+    usd += ((inputTokens - cachedInputTokens) * rate.input + cachedInputTokens * rate.cached +
+      outputTokens * rate.output) / 1e6;
+  }
+  return { usd, ratesPerMillion: Object.fromEntries(prices) };
+}
+
+export function statistics(observations, turns, reads = [], rates = {}, changes = []) {
+  const bindings = new Map(observations.filter(row => row.id && row.key).map(row => [row.key, row.id]));
+  const groups = Object.groupBy(observations, row => row.id ?? bindings.get(row.key) ?? row.key);
   const required = Object.values(groups).filter(group => group.some(row =>
     row.disposition === 'required' && row.verdict === 'confirmed'));
   const overlap = {};
+  const contributions = {};
   for (const group of required) {
+    for (const [phase, rows] of Object.entries(Object.groupBy(group, row =>
+      row.round === 1 ? 'initial' : row.round > 1 ? 'repeat' : 'unknown'))) {
+      for (const role of new Set(rows.flatMap(row => row.roles))) {
+        const key = phase + '/' + role;
+        contributions[key] = (contributions[key] ?? 0) + 1;
+      }
+    }
     const roles = new Set(group.flatMap(row => row.roles));
     for (const a of roles) for (const b of roles) {
       const pair = a + '/' + b;
       overlap[pair] = (overlap[pair] ?? 0) + 1;
     }
   }
+  const unique = new Map();
+  for (const [index, row] of turns.entries()) {
+    if (row.type && row.type !== 'turn') continue;
+    unique.set(row.turn ? row.thread + '/' + row.turn : index, row);
+  }
+  turns = [...unique.values()];
   const spans = turns.map(row => [row.start, row.end]).sort(([a], [b]) => a - b);
   let unionMs = 0;
   let last = 0;
@@ -37,10 +73,28 @@ export function statistics(observations, turns, reads = []) {
   const quantile = p => sizes[Math.ceil(p * sizes.length) - 1] ?? null;
   const accepted = required.filter(group => group.some(row => row.accepted));
   const fixed = accepted.filter(group => group.some(row => row.attempt === 1 && row.resolution === 'fixed'));
+  const cost = estimate(turns, rates);
+  const complexity = {};
+  for (const row of changes) {
+    const key = [row.repo, row.round, row.category].join('/');
+    const group = complexity[key] ??= { files: 0, additions: 0, deletions: 0 };
+    group.files++;
+    for (const field of ['additions', 'deletions']) {
+      group[field] = group[field] !== null && Number.isSafeInteger(row[field]) ? group[field] + row[field] : null;
+    }
+  }
   return {
     observed: { observations: observations.length, turns: turns.length, reads: reads.length },
+    estimated: { cost, fix: estimate(turns.filter(row => row.stage === 'fix'), rates),
+      usdPerRequired: cost && required.length ? cost.usd / required.length : null },
     calculated: {
-      required: required.length, overlap, unionMs, tokens,
+      complexity,
+      required: required.length, overlap, contributions, unionMs, tokens,
+      critical: required.filter(group => group.some(row => ['P0', 'P1'].includes(row.severity))).length,
+      regressions: Object.values(groups).filter(group => group.some(row => row.history === 'regression')).length,
+      partial: accepted.filter(group => group.some(row => row.resolution === 'partial-fix')).length,
+      reopened: accepted.filter(group => group.some(row => row.reopened)).length,
+      fixMs: turns.filter(row => row.stage === 'fix').reduce((sum, row) => sum + row.end - row.start, 0),
       tokensPerRequired: required.length && tokens !== null ? tokens / required.length : null,
       firstFixRate: accepted.length ? fixed.length / accepted.length : null,
       repeatedReads: reads.length - new Set(reads.map(row => JSON.stringify([row.file, row.version, row.range]))).size,
@@ -52,4 +106,18 @@ export function statistics(observations, turns, reads = []) {
 
 export function experiment() {
   return { status: 'BLOCKED', pending: ['Q4', 'Q5', 'Q6'], budget: null, thresholds: null };
+}
+
+export function notice({ status, stage, role, head, reference, coverage, counts, blockers = [], questions = [] }) {
+  if (!reference || !status || !role || !stage || !head) throw Error('Incomplete notice');
+  const required = [status, stage, role, head, reference, ...blockers, ...questions].join('\n');
+  const detail = [coverage, counts].filter(Boolean).join('\n');
+  const room = 600 - required.length - 1;
+  if (room <= 1 || !detail) return required;
+  return required + '\n' + (detail.length > room ? detail.slice(0, room - 1) + '…' : detail);
+}
+
+export function logSummary({ exitCode, errors = [], skipped = [], totals, log, command }) {
+  if (!Number.isInteger(exitCode) || !(log || command)) throw Error('Missing execution evidence');
+  return { exitCode, errors, skipped, totals, log, command: log ? undefined : command };
 }
