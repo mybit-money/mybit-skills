@@ -176,7 +176,7 @@ test('repeat coverage, history fallback and placeholder decisions', () => {
       { open: true, disposition: 'recommended', directions: ['lean'] }] };
   assert.deepEqual(plan(input), ['correctness']);
   assert.deepEqual(plan({ ...input, contract: true, authorization: true, ui: true }),
-    ['correctness', 'spec', 'security', 'ui']);
+    ['security', 'correctness', 'spec', 'ui']);
   assert.deepEqual(plan({ ...input, previous: { ...input.previous, baseChanged: true } }), ['tests']);
   assert.deepEqual(plan({ ...input, previous: { ...input.previous, ancestor: false } }), ['tests']);
   assert.deepEqual(plan({ ...input, previous: { ...input.previous, reliable: false } }), ['tests']);

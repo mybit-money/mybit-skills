@@ -4,6 +4,25 @@
   "required": ["version", "thread", "change", "created", "settings", "files", "verdict", "publication", "sync"],
   "properties": {
     "version": { "const": 2 },
+    "run": { "type": ["integer", "string"] },
+    "experiments": {
+      "type": "object",
+      "required": ["parallel_reviewer", "early_validator"],
+      "additionalProperties": false,
+      "properties": {
+        "parallel_reviewer": { "type": "boolean" },
+        "early_validator": { "type": "boolean" }
+      }
+    },
+    "registry": {
+      "type": "object",
+      "required": ["run", "scope", "decision", "reference", "at"],
+      "properties": {
+        "decision": { "enum": ["granted", "denied", "blocked", "revoked", "closed"] },
+        "reference": { "type": "string", "minLength": 1 },
+        "at": { "type": "string", "format": "date-time" }
+      }
+    },
     "thread": { "type": "string", "pattern": "^thr_[a-zA-Z0-9_-]+$" },
     "change": { "type": "string" },
     "created": { "type": "string", "format": "date-time" },

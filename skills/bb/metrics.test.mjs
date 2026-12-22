@@ -68,6 +68,22 @@ const first = turn('a', 100, 400, { totalTokens: 110, inputTokens: 100, cachedIn
 const second = turn('b', 500, 700, { totalTokens: 160, inputTokens: 140, cachedInputTokens: 80,
   outputTokens: 20, reasoningOutputTokens: 7 });
 
+test('report restores sanitized reasons, revisions and phase without raw content', () => {
+  const deps = { env: { BB_THREAD_ID: 'thr_parent' }, load: () => first };
+  const row = { key: 'r1', primary: 'REV', verdict: 'confirmed', disposition: 'required', title: 'PRIVATE' };
+  const plans = [{ object: 'app/57', round: 1, queue: ['lean'], decisions: [
+    { role: 'lean', selected: true, trigger_reason: ['initial'], text: 'PRIVATE' }
+  ] }];
+  const data = collect({ run: 1, plans, maps: [{ round: 1, findings: [] }, { round: 1, findings: [row] }],
+    tasks: [{ ...task, ready: 90, dependencies: [], wait_reason: 'slot' }] }, deps);
+  const report = collect({ run: 1, records: data.added, report: true }, deps);
+  assert.equal(report.breakdown[1].late_findings[0].key, 'r1');
+  assert.equal(report.breakdown[1].waits.slot, 10);
+  assert.deepEqual(report.breakdown[1].plans[0].decisions[0].trigger_reason, ['initial']);
+  assert.equal(report.total.totalTokens, 110);
+  assert.equal(JSON.stringify([data, report]).includes('PRIVATE'), false);
+});
+
 test('raw bb pages use seq, discard messages and use total instead of last', () => {
   const page = Array.from({ length: 200 }, (_, i) => ({
     threadId: 'thr_one', seq: i * 2 + 1, type: 'item/completed', data: { text: 'PRIVATE' },

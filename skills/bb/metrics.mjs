@@ -1,3 +1,7 @@
+import { telemetry } from './context.mjs';
+import { breakdown } from './breakdown.mjs';
+import { estimate } from './review.mjs';
+import { modes } from './schedule.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -89,7 +93,7 @@ export function summarize(records) {
   const turns = new Map(), findings = new Map();
   for (const row of records) {
     if (row.type === 'findings') findings.set(row.round, row.counts);
-    else if (row.type !== 'skills') turns.set(row.thread + '/' + row.turn, row);
+    else if (!row.type || row.type === 'turn') turns.set(row.thread + '/' + row.turn, row);
   }
   const rows = [...turns.values()];
   if (!rows.length) return { total: null, stages: [], checks: [] };
@@ -130,6 +134,7 @@ export function configSnapshot(config) {
   return {
     ...fields(['defaults', 'worker', 'reviewer', 'validator'], key => execution(config[key])),
     dimensions: fields(dimensions, key => execution(config.dimensions?.[key])),
+    experiments: modes(config),
     max_parallel: limit('max_parallel'),
     max_fix_rounds: limit('max_fix_rounds'),
     metrics: fields(['enabled', 'show_summary', 'show_breakdown', 'save_history', 'publish_to_pr'], key =>
@@ -167,6 +172,23 @@ function skillsVersion({ entrypoint, entrySkill, prompt, effectiveConfig }) {
   return version;
 }
 
+// Persist only the structured identifiers needed to replay a report.
+function evidence(input) {
+  const plans = (input.plans ?? []).map(({ object, round, queue, decisions }) => ({
+    object: label(object?.replace('#', '/')), round, queue: queue.map(label),
+    decisions: decisions.map(({ role, selected, trigger_reason }) => ({
+      role: label(role), selected: selected === true, trigger_reason: trigger_reason.map(label)
+    }))
+  }));
+  const maps = (input.maps ?? []).map(({ round, findings }) => ({
+    round, findings: findings.map(row => fields(
+      ['key', 'primary', 'verdict', 'disposition', 'previousId', 'duplicateOf', 'id'],
+      key => row[key] ? label(row[key]) : null))
+  }));
+  if ([...plans, ...maps].some(row => !integer(row.round))) throw Error('Missing evidence round');
+  return { plans, maps };
+}
+
 export function collect(input, { load = readEvents, home = homedir(), env = process.env } = {}) {
   if (input.enabled === false) return { disabled: true };
   const { run, tasks = [], findings, round, save_history = false } = input;
@@ -175,6 +197,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     throw Error('Invalid coordinator, run or history setting');
   }
   const file = join(home, '.bb', 'thread-storage', parent, 'review-metrics', run + '.jsonl');
+  const experiments = modes(input.effectiveConfig, input.overrides);
   const records = save_history
     ? (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(s => JSON.parse(s)) : [])
     : [...(input.records ?? [])];
@@ -188,7 +211,16 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     records.push(row);
     added.push(row);
   };
-  if (input.start && !records.length) append({ type: 'skills', skills: skillsVersion(input) });
+  if (input.start && !records.length) append({ type: 'skills', experiments, skills: skillsVersion(input) });
+  const saved = records.find(r => r.type === 'skills')?.experiments ?? experiments;
+  const snapshots = records.filter(r => r.type === 'evidence').map(r => r.value);
+  if (input.plans?.length || input.maps?.length) {
+    const value = evidence(input);
+    if (!snapshots.some(row => JSON.stringify(row) === JSON.stringify(value))) {
+      append({ type: 'evidence', value });
+      snapshots.push(value);
+    }
+  }
   for (const task of tasks) {
     const { thread, stage, round, role } = task;
     if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) ||
@@ -199,7 +231,17 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
       const sample = measure(load(thread), previous);
       if (!sample) { unavailable.push({ thread, role, reason: 'no completed turn' }); continue; }
       if (previous.some(r => r.turn === sample.turn)) continue;
-      append({ type: 'turn', stage, round, role, thread, ...sample, provider: label(task.provider),
+      const phase = task.phase ?? (dimensions.includes(role) ? 'check' : stage === 'review' ? role : stage);
+      const ready = integer(task.ready) && task.ready <= sample.start ? task.ready : null;
+      const attempt = records.filter(r => r.type === 'turn' && r.round === round &&
+        r.role === role && r.phase === phase).length + 1;
+      const { inputTokens: count, cachedInputTokens: cache } = sample.tokens;
+      append({ type: 'turn', experiments: saved, phase: label(phase), attempt,
+        ready, queue_wait_ms: ready === null ? null : sample.start - ready,
+        wait_reason: task.wait_reason ? label(task.wait_reason) : null,
+        dependencies: Array.isArray(task.dependencies) ? task.dependencies.map(label) : null,
+        uncached_input: integer(count) && integer(cache) && count >= cache ? count - cache : null,
+        ...telemetry(sample), stage, round, role, thread, ...sample, provider: label(task.provider),
         model: label(sample.model ?? task.model), reasoning: label(sample.reasoning ?? task.reasoning) });
     } catch (error) {
       // Errors from bb may contain raw log content. Expose only the code.
@@ -217,7 +259,14 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     result.skills = records.find(r => r.type === 'skills')?.skills ?? null;
     const { total, stages, checks } = summarize(records);
     if (input.show_summary !== false) Object.assign(result, { total, stages, elapsedMs: Date.now() - run });
-    if (input.show_breakdown !== false) result.checks = checks;
+    if (input.show_breakdown !== false) {
+      result.checks = checks;
+      const turns = records.filter(r => r.type === 'turn');
+      const plans = new Map();
+      for (const plan of snapshots.flatMap(row => row.plans)) plans.set(plan.round + '/' + plan.object, plan);
+      const details = { plans: [...plans.values()], maps: snapshots.flatMap(row => row.maps) };
+      result.breakdown = breakdown(turns, [], details, rows => estimate(rows, input.rates ?? {}));
+    }
   }
   return result;
 }
