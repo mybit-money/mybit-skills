@@ -1,28 +1,119 @@
 # mybit-skills
 
-Agent skills for mybit projects (Next.js + Mantine + Firebase), packaged as one plugin for Claude Code and Codex. Other agents can install the same skills with `npx skills`.
+Agent skills for mybit projects (Next.js + Mantine + Firebase), packaged as one plugin for Claude Code and Codex.
 
-| Skill | What it does |
+## Сравнение скилов ревью
+
+В этой ветке `old-*` сохраняют прежний процесс с новыми именами. Скилы `bb-*` можно вызывать вручную или поручать агентам в bb. Модель, reasoning и число раундов выбирает координатор.
+
+| Задача | Старая версия | Новая версия | Что изменилось |
+| --- | --- | --- | --- |
+| Ревью в файл | [old-review](skills/mybit-dev/old-review/SKILL.md) | [bb-review-to-file](skills/mybit-dev/bb-review-to-file/SKILL.md) | Обновляет отчёт с сохранением ответов. Коммит по запросу |
+| Ревью в PR | — | [bb-review-to-gh](skills/mybit-dev/bb-review-to-gh/SKILL.md) | Публикует замечания и сводку. При повторном запуске принимает исправления |
+| Разбор с владельцем | [old-review-fix](skills/mybit-dev/old-review-fix/SKILL.md) | [bb-review-fix](skills/mybit-dev/bb-review-fix/SKILL.md) | Берёт открытые пункты из PR или файла за один проход. Собирает вопросы вместе |
+| Автономный разбор | [old-review-fix-auto](skills/mybit-dev/old-review-fix-auto/SKILL.md) | [bb-review-fix-auto](skills/mybit-dev/bb-review-fix-auto/SKILL.md) | Один проход без вложенного оркестратора. Разрешения на push и публикацию задаются отдельно |
+
+Общие правила для новых скилов — [как искать замечания](skills/mybit-dev/shared/review.md), [как их разбирать](skills/mybit-dev/shared/receiving.md), [обсуждения GitHub](skills/mybit-dev/shared/github.md) и [формат файла](skills/mybit-dev/shared/file.md).
+
+## Параллельное ревью в bb
+
+В треде bb из `mybit-home` доступны два сценария после подключения пользовательских скилов.
+
+```text
+/bb-orchestrate Продолжи реализацию OpenSpec
+```
+
+Эта команда запускает одну группу задач с push, открытием PR, публикацией ревью, автономными исправлениями и перепроверкой до остановки перед merge. Если выбор change неоднозначен, добавь его имя. Для запуска не нужны `init` и проектный YAML.
+
+| Команда | Граница работы |
 | --- | --- |
-| `review` | Reviews a branch or commit range into `CODE-REVIEW.md` |
-| `review-fix` | Validates and closes open items in `CODE-REVIEW.md` |
-| `review-fix-auto` | Closes every open section of `CODE-REVIEW.md` in one unattended run |
+| [`/bb-orchestrate`](skills/bb/bb-orchestrate/SKILL.md) | Одна группа OpenSpec или исправления в существующих PR, включая повторные раунды проверки |
+| [`/bb-review`](skills/bb/bb-review/SKILL.md) | Один параллельный раунд без исправлений. По умолчанию отчёт в чат |
+
+См. [примеры запуска](prompts/bb-openspec.md), [настройки моделей](skills/bb/orchestrator.yaml) и [правила запуска тредов](skills/bb/coordination.md).
+
+1. Координатор фиксирует версии и [основания решений](skills/mybit-dev/shared/intent.md), выбирает применимые направления и создаёт независимые треды с [единым форматом ответа](skills/mybit-dev/shared/dimension.md).
+2. [bb-review-validate](skills/mybit-dev/bb-review-validate/SKILL.md) сверяет покрытие, объединяет дубли и пытается опровергнуть каждую находку.
+3. Reviewer собирает один отчёт. При `required` координатор возвращает работу Worker в пределах поручения, затем организует перепроверку. `ask` требует решения владельца. `recommended` и `optional` сами по себе не запускают новый раунд.
+
+| Направление | Что проверяет |
+| --- | --- |
+| [bb-review-correctness](skills/mybit-dev/bb-review-correctness/SKILL.md) | Граничные случаи, регрессии, повторы |
+| [bb-review-spec](skills/mybit-dev/bb-review-spec/SKILL.md) | OpenSpec, объём этапа, совместимость PR |
+| [bb-review-standards](skills/mybit-dev/bb-review-standards/SKILL.md) | Правила проекта и границы ответственности |
+| [bb-review-lean](skills/mybit-dev/bb-review-lean/SKILL.md) | Польза упрощений и назначение абстракций на примере SigningProvider |
+| [bb-review-security](skills/mybit-dev/bb-review-security/SKILL.md) | Права, секреты, подписи и данные |
+| [bb-review-performance](skills/mybit-dev/bb-review-performance/SKILL.md) | Нагрузка, запросы и стоимость |
+| [bb-review-ui](skills/mybit-dev/bb-review-ui/SKILL.md) | Поведение интерфейса и доступность |
+| [bb-review-tests](skills/mybit-dev/bb-review-tests/SKILL.md) | Способность тестов обнаружить регрессию |
+
+Для точечной проверки вызови одно направление, например `mybit-skills:bb-review-lean <URL PR>`. Оно отвечает в чат без публикации. Прямой вызов `bb-review-to-gh` или `bb-review-to-file` сохраняет режим одного ревьюера.
+
+Для старого отчёта в общей ленте PR можно начать сразу с `mybit-skills:bb-review-fix <URL PR>`. Переносить его в файл не нужно.
+
+### Подключение пользовательских скилов bb
+
+В Windows из корня клона `mybit-skills` один раз создай ссылки для двух команд. Существующие регистрации с теми же именами сначала проверь через `bb skill list`.
+
+```powershell
+foreach ($name in 'bb-orchestrate', 'bb-review') {
+    $target = (Resolve-Path -LiteralPath "skills/bb/$name").Path
+    New-Item -ItemType Junction -Path "$HOME/.bb/skills/$name" -Target $target
+}
+bb skill list
+```
+
+Открой новый тред. Для этого варианта нужен локальный клон `mybit-skills` на той же машине и на ветке, содержащей скилы. bb загружает две точки входа. Они читают остальные инструкции из клона по абсолютным путям, поэтому не зависят от расположения кеша провайдера. Смена ветки меняет доступные инструкции. Обычный плагин Claude Code или Codex для запуска этих команд не требуется.
+
+### Настройки проекта
+
+Без `.bb/orchestrator.yaml` действуют [общие настройки](skills/bb/orchestrator.yaml). При запуске скил показывает краткую сводку и один раз за тред подсказывает, как создать файл. Обычный запуск ничего не записывает в конфигурацию.
+
+| Команда | Результат |
+| --- | --- |
+| `/bb-orchestrate init` или `/bb-review init` | Создаёт закомментированный шаблон в рабочем проекте через Node.js. Существующий файл сохраняет |
+| `/bb-orchestrate config` или `/bb-review config` | Показывает итоговые настройки всех ролей и проверяет модели и reasoning через bb. Работает без записи |
+
+Оба режима завершаются без запуска агентов. Для изменения одной настройки раскомментируй только нужное поле и его родительские ключи. При другой структуре клонов укажи `skills_root` относительно корня рабочего проекта. Пример для изменения модели Lean и числа параллельных проверок
+
+```yaml
+skills_root: ../mybit-skills/skills/mybit-dev
+dimensions:
+  lean: {model: gpt-6.3-astra}
+max_parallel: 2
+```
+
+### Статистика ревью
+
+По умолчанию координатор собирает время, токены и долю кеша по ходам дочерних агентов, а по направлениям ещё и результаты независимой проверки находок. В чате видны стадии, раунды и отдельные проверки. Расход самого координатора в сумму токенов не входит. Время параллельных проверок учитывается отдельно от суммы длительностей. При неполных данных о расходе выводится `N/A`.
+
+Для [сбора статистики](skills/bb/metrics.md) нужен Node.js 22+ и доступ к локальному журналу bb. История каждого запуска лежит вне git в `~/.bb/thread-storage/<координатор>/review-metrics/<run>.jsonl`. Там сохраняются параметры ролей, идентификаторы, время, счётчики и количество вердиктов. Тексты проверок и команд не сохраняются. По умолчанию метрики остаются локальными.
+
+В `.bb/orchestrator.yaml` можно переопределить любой из параметров.
+
+```yaml
+metrics:
+  enabled: true
+  show_summary: true
+  show_breakdown: true
+  save_history: true
+  publish_to_pr: false
+```
+
+Проверка расчётов — `node --test skills/bb/metrics.test.mjs`.
 
 ## Install
 
-Pick one route per agent: installing both gives you every skill twice.
+The marketplace commands below install the published branch. For this draft, keep the full plugin tree together. The bb skills read sibling files under `skills/mybit-dev/shared/`, so copying one skill folder alone is insufficient.
 
 ```bash
-# Claude Code — skills appear as /mybit-skills:review and so on
+# Claude Code
 claude plugin marketplace add mybit-money/mybit-skills
 claude plugin install mybit-skills@mybit
 
 # Codex
 codex plugin marketplace add mybit-money/mybit-skills
 codex plugin add mybit-skills@mybit
-
-# Other agents (copies editable files into your project)
-npx skills@latest add mybit-money/mybit-skills --skill review --skill review-fix --skill review-fix-auto
 ```
 
 ## Updating
@@ -55,5 +146,6 @@ npx skills@latest add mybit-money/mybit-skills --skill localizing-with-next-intl
 
 ## Layout
 
-- `skills/mybit-dev/` — skills shipped in the plugin. Each needs an entry in `.claude-plugin/plugin.json`.
+- `skills/bb/` — native bb coordinators, settings and thread lifecycle rules.
+- `skills/mybit-dev/` — each public skill has an entry in `.claude-plugin/plugin.json`. Shared instructions live under `shared/`.
 - `skills/extra/` — public, not in the plugin.

@@ -1,0 +1,27 @@
+defaults:
+  provider: codex
+  model: gpt-6.3-astra
+  reasoning: medium
+worker:
+  reasoning: high
+reviewer:
+  reasoning: xhigh
+validator:
+  reasoning: xhigh
+dimensions:
+  correctness: {reasoning: xhigh}
+  spec: {reasoning: high}
+  standards: {}
+  lean: {model: gpt-6.2-astra}
+  security: {reasoning: max}
+  performance: {reasoning: high}
+  ui: {}
+  tests: {reasoning: high}
+max_parallel: 3
+max_fix_rounds: 3
+metrics:
+  enabled: true
+  show_summary: true
+  show_breakdown: true
+  save_history: true
+  publish_to_pr: false
