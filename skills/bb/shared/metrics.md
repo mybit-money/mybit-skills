@@ -27,7 +27,7 @@
 {"run":1797613684166,"save_history":true,"tasks":[
   {"stage":"review","round":1,"role":"lean","thread":"thr_example","provider":"codex","model":"gpt-6.2-astra","reasoning":"medium"}
 ]}
-'@ | node "D/../bb/metrics.mjs"
+'@ | node "D/../bb/shared/metrics.mjs"
 ```
 
 - `implementation` — Worker, `round: 0`. Для исправлений укажи `fix` и номер прохода с 1. В обоих случаях `role: worker`.

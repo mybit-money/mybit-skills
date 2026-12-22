@@ -151,7 +151,7 @@ function skillsVersion({ entrypoint, entrySkill, prompt, effectiveConfig }) {
     try { return sha256(readFileSync(path)); }
     catch { return null; }
   };
-  const local = fields(entrySkills, name => hash(join(import.meta.dirname, name, 'SKILL.md')));
+  const local = fields(entrySkills, name => hash(join(import.meta.dirname, '..', name, 'SKILL.md')));
   const entrySha256 = entrypoint ? hash(entrypoint) : null;
   const skill = entrySkills.includes(entrySkill) ? entrySkill : null;
   const version = {
@@ -160,7 +160,7 @@ function skillsVersion({ entrypoint, entrySkill, prompt, effectiveConfig }) {
     entryMatchesLocal: entrySha256 && local[skill] ? entrySha256 === local[skill] : null,
     prompts: {
       requestSha256: typeof prompt === 'string' ? sha256(prompt) : null,
-      localExamplesSha256: hash(join(import.meta.dirname, '..', '..', 'prompts', 'bb-openspec.md')),
+      localExamplesSha256: hash(join(import.meta.dirname, '..', '..', '..', 'prompts', 'bb-openspec.md')),
     },
     effectiveConfig: configSnapshot(effectiveConfig),
   };
