@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { ordered, selection, dispatch, modes } from './schedule.mjs';
+import { ordered, selection, dispatch, advance, modes } from './schedule.mjs';
 import { startRun, consent } from './runs.mjs';
 import { contextUsage } from './context.mjs';
 import { statistics } from './review.mjs';
@@ -13,6 +13,17 @@ import { statistics } from './review.mjs';
 const cli = data => JSON.parse(execFileSync(process.execPath,
   [fileURLToPath(new URL('./operation.mjs', import.meta.url))], { input: JSON.stringify(data) }));
 const roles = ['tests','performance','spec','correctness','security','standards','lean'];
+
+test('cached BB entrypoints resolve shared instructions from the trusted clone', () => {
+  const root = join(import.meta.dirname, '..', '..', 'mybit-dev');
+  for (const name of ['bb-review', 'bb-orchestrate']) {
+    const text = readFileSync(join(import.meta.dirname, '..', name, 'SKILL.md'), 'utf8');
+    assert.doesNotMatch(text, /\]\(\.\.\//);
+    const paths = [...text.matchAll(/`D\/([^`]+)`/g)].map(match => match[1]);
+    assert.ok(paths.includes('../bb/shared/coordination.md'));
+    for (const path of paths) assert.ok(existsSync(join(root, path)), path);
+  }
+});
 
 test('B1: fill released slots, preserve plan and skip reasons', () => {
   const times = Object.fromEntries(roles.map((r,i) => [r,[407,458,472,746,1142,224,193][i]]));
@@ -145,6 +156,58 @@ test('head change cancels pending assembly and stale reports',()=>{
   assert.equal(dispatch({...state,current:state.versions,blocked:['tests']}).status,'BLOCKED');
 });
 
+test('schedule replays notifications once and requests project checks only on the first assembly', () => {
+  const current = { pr: 'a/b' };
+  const call = input => cli({ action: 'schedule', current, ...input });
+  let step = call({ config: { max_parallel: 1 }, queue: ['tests'], versions: current, round: 2 });
+  const complete = (job, candidates = false) => {
+    step = call({ state: step.state, event: { round: 2, planVersion: 0, job, status: 'DONE', candidates } });
+  };
+  assert.deepEqual(step.state.running, ['tests']);
+  complete('tests');
+  assert.deepEqual(step.jobs, ['validate']);
+  complete('tests');
+  assert.equal(step.status, 'WAIT');
+  complete('validate');
+  assert.equal(step.checkJob, 'assemble:0');
+  complete('assemble:0', true);
+  assert.deepEqual(step.jobs, ['revalidate:0']);
+  complete('revalidate:0');
+  assert.deepEqual(step.jobs, ['assemble:1']);
+  assert.equal(step.checkJob, null);
+  complete('assemble:1');
+  assert.equal(step.status, 'READY');
+  assert.equal(call({ state: step.state }).status, 'READY');
+  complete('publish:1', true);
+  assert.deepEqual(step.jobs, ['revalidate:1']);
+  complete('revalidate:1');
+  assert.deepEqual(step.jobs, ['assemble:2']);
+  assert.equal(step.checkJob, null);
+  complete('assemble:2');
+  complete('publish:1', true);
+  assert.equal(step.status, 'READY');
+  const stale = call({ state: step.state, current: { pr: 'a/c' } });
+  assert.equal(stale.status, 'REPLAN');
+  assert.equal(stale.nextPlanVersion, 1);
+  const fresh = call({ limit: 1, queue: ['tests'], round: 2, planVersion: stale.nextPlanVersion,
+    versions: { pr: 'a/c' }, current: { pr: 'a/c' } });
+  const late = call({ state: fresh.state, current: { pr: 'a/c' },
+    event: { round: 2, planVersion: 0, job: 'tests', status: 'DONE' } });
+  assert.deepEqual(late.state.running, ['tests']);
+  assert.equal(call({ state: late.state }).status, 'BLOCKED');
+});
+
+test('a slow prevalidation hands off to both final roles after the last direction', () => {
+  const input = { limit: 2, queue: ['tests','lean','spec'], running: ['prevalidate'],
+    reports: ['tests','lean','spec'], experiments: { early_validator: true, parallel_reviewer: true } };
+  const pending = advance(input);
+  assert.equal(pending.status, 'WAIT');
+  const next = advance({ state: pending.state, event: {
+    job: 'prevalidate', round: 1, planVersion: 0, status: 'DONE' } });
+  assert.deepEqual(next.jobs, ['validate','prepare']);
+  assert.equal(next.checkJob, 'prepare');
+});
+
 test('weighted context and separate failed attempts with unknown coverage',()=>{
   const turns=[1,3].map((model_calls,i)=>({round:1,start:i,end:i+1,role:'spec',phase:'check',
     turn:String(i),dependencies:[],model_calls,average_context:100+100*i,peak_context:200,
@@ -163,14 +226,13 @@ test('full B1 replay through dispatcher, early handoff and late finding', () => 
     spec:472, standards:224, lean:193, prepare:100, prevalidate:220, validate:320,
     'assemble:0':50, 'revalidate:0':90, 'assemble:1':60 };
   for (const parallel_reviewer of [false,true]) for (const early_validator of [false,true]) {
-    const state = {limit:4,queue:ordered(['performance',...roles]),reports:[],done:[],
-      substantive:['spec'],experiments:{parallel_reviewer,early_validator}};
+    let result = advance({limit:4,queue:['performance',...roles],experiments:{parallel_reviewer,early_validator}});
     const active = new Map(), started = new Map();
-    let now = 0, status;
+    const checks = [];
+    let now = 0;
     for (let step=0; step<25; step++) {
-      const result = dispatch({...state,running:[...active.keys()]});
-      status = result.status;
-      if (status === 'READY') break;
+      if (result.status === 'READY') break;
+      if (result.checkJob) checks.push(result.checkJob);
       for (const job of result.jobs) {
         assert.ok(!started.has(job));
         started.set(job,now);
@@ -180,16 +242,76 @@ test('full B1 replay through dispatcher, early handoff and late finding', () => 
       const [job,end] = [...active].sort((a,b)=>a[1]-b[1])[0];
       now = end;
       active.delete(job);
-      if (roles.includes(job)) state.reports.push(job);
-      else state.done.push(job);
-      if (job === 'assemble:0') state.late=true;
-      if (job === 'revalidate:0') Object.assign(state,{late:false,revision:1});
-      if (job === 'assemble:1') state.reviewedRevision=1;
+      result = advance({state: result.state, event: {round:1, planVersion:0, job,
+        status:'DONE', candidates:job === 'spec' || job === 'assemble:0'}});
     }
-    assert.equal(status,'READY');
+    assert.equal(result.status,'READY');
+    assert.deepEqual(checks,[parallel_reviewer ? 'prepare' : 'assemble:0']);
     assert.equal(started.get('validate'),1142);
     assert.equal(started.has('prevalidate'),early_validator);
     assert.equal(started.has('prepare'),parallel_reviewer);
     assert.ok(started.get('assemble:1') > started.get('revalidate:0'));
   }
+});
+
+test('a late candidate from prepare is validated in either completion order, blockers persist', () => {
+  const first = advance({ limit: 2, queue: ['tests'], experiments: { parallel_reviewer: true } });
+  const finish = (step, job, status = 'DONE') => advance({ state: step.state,
+    event: { round: 1, planVersion: 0, job, status, candidates: job === 'prepare' } });
+  const ready = finish(first, 'tests');
+  for (const [a, b] of [ready.jobs, ready.jobs.toReversed()]) {
+    const waiting = finish(ready, a);
+    assert.equal(waiting.status, 'WAIT');
+    assert.deepEqual(finish(waiting, b).jobs, ['revalidate:0']);
+    const stopped = finish(waiting, b, 'BLOCKED');
+    assert.equal(advance({state: stopped.state}).status, 'BLOCKED');
+  }
+});
+
+test('all completion orders with four directions, checkpoints and repeated notifications', t => {
+  const queue = ['lean', 'security', 'tests', 'spec'];
+  const versions = { pr: 'a/b' };
+  let paths = 0;
+  function visit({ state, status, checkJob }, checks = 0, late = 0) {
+    if (checkJob) checks++;
+    assert.ok(state.running.length <= state.limit);
+    assert.equal(new Set(state.running).size, state.running.length);
+    if (status === 'READY') {
+      assert.equal(state.running.length, 0);
+      assert.equal(state.reports.length, queue.length);
+      assert.equal(checks, 1);
+      assert.equal(state.revision, late);
+      assert.equal(state.reviewedRevision, late);
+      paths++;
+      return;
+    }
+    assert.ok(state.running.length > 0);
+    const saved = JSON.parse(JSON.stringify(state));
+    assert.deepEqual(advance({ state: saved, current: versions }).jobs, []);
+    for (const job of state.running) {
+      const options = job === 'prepare' || job === 'assemble:0' ? [false, true] : [job === 'spec' || job === 'tests'];
+      for (const candidates of options) {
+        const event = { round: 1, planVersion: 0, status: 'DONE', job, candidates };
+        const next = advance({ state: saved, current: versions, event });
+        assert.deepEqual(advance({ state: next.state, current: versions, event }).state, next.state);
+        visit(next, checks, late + Number(candidates && !queue.includes(job)));
+      }
+    }
+  }
+  for (const limit of [1, 2, 4]) for (const parallel_reviewer of [false, true]) {
+    for (const early_validator of [false, true]) {
+      visit(advance({ queue, limit, experiments: { parallel_reviewer, early_validator }, versions, current: versions }));
+    }
+  }
+  t.diagnostic(paths + ' completed schedules');
+});
+
+test('statistics retains all costs but drops obsolete observations after replan', () => {
+  const old = { round: 2, key: 'a', roles: ['spec'], disposition: 'required', verdict: 'confirmed' };
+  const turns = [{ round: 2, role: 'spec', phase: 'check', start: 10, end: 14, tokens: { totalTokens: 10 } }];
+  const plan = selection({ round: 2, planVersion: 1, applicable: ['spec'] });
+  const result = statistics([old], turns, [], {}, [], { plans: [plan] });
+  assert.equal(result.calculated.required, 0);
+  assert.equal(result.calculated.tokens, 10);
+  assert.deepEqual(result.breakdown[2].missing, ['spec']);
 });

@@ -1,3 +1,5 @@
+import { normalizeFinding } from './findings.mjs';
+
 const sum = values => values.length && values.every(Number.isFinite)
   ? values.reduce((n, value) => n + value, 0) : null;
 const group = (rows, key, fn) => Object.fromEntries(
@@ -55,7 +57,7 @@ function findings(rows) {
   const originals = new Map();
   for (const row of rows) {
     if (row.duplicate || row.duplicateOf || row.verdict === 'duplicate') continue;
-    originals.set(row.key ?? row.id, row);
+    originals.set(row.key ?? row.id, normalizeFinding(row));
   }
   const confirmed = [...originals.values()].filter(r => r.verdict === 'confirmed');
   return group(confirmed, r => r.primary ?? r.roles?.[0] ?? 'unknown', batch =>
@@ -65,17 +67,31 @@ function findings(rows) {
     })));
 }
 
-export function breakdown(turns, observations, { plans = [], maps = [] }, estimate) {
+// Older logs implicitly belong to the initial plan. A plan with no turns still has missing checks.
+export function planVersions(turns, observations, { plans = [], maps = [] }) {
+  const latest = new Map();
+  for (const list of [turns, plans, maps, observations]) for (const row of list) {
+    const version = row.planVersion ?? 0;
+    if (!Number.isSafeInteger(version) || version < 0) throw Error('Invalid plan version');
+    latest.set(row.round, Math.max(latest.get(row.round) ?? 0, version));
+  }
+  return latest;
+}
+
+export function breakdown(turns, observations, { plans = [], maps = [] }, estimate,
+  latest = planVersions(turns, observations, { plans, maps })) {
   const stats = rows => usage(rows, estimate);
-  return group(turns, row => row.round, rows => {
-    const round = rows[0].round;
-    const checks = rows.filter(r => r.phase === 'check' ||
-      (r.stage === 'review' && !['reviewer','validator'].includes(r.role)));
+  const result = {};
+  for (const [round, planVersion] of latest) {
+    const active = r => r.round === round && (r.planVersion ?? 0) === planVersion;
+    const rows = turns.filter(r => r.round === round);
+    const checks = rows.filter(r => active(r) && (r.phase === 'check' ||
+      (r.stage === 'review' && !['reviewer','validator'].includes(r.role))));
     const extra = rows.filter(r => ['revalidate','reassemble'].includes(r.phase));
-    const selected = plans.filter(p => p.round === round);
+    const selected = plans.filter(active);
     const expected = new Set(selected.flatMap(p => p.queue));
     const started = new Set(checks.map(r => r.role));
-    const versions = maps.filter(m => m.round === round);
+    const versions = maps.filter(active);
     const seen = new Set(versions[0]?.findings.map(r => r.key));
     const late = new Map();
     for (const version of versions.slice(1)) for (const r of version.findings) {
@@ -83,8 +99,8 @@ export function breakdown(turns, observations, { plans = [], maps = [] }, estima
       else if (!seen.has(r.key))
         late.set(r.key, { key: r.key, source: r.primary, verdict: r.verdict });
     }
-    const current = versions.at(-1)?.findings ?? observations.filter(r => r.round === round);
-    return { experiments: rows[0].experiments, plans: selected,
+    const current = versions.at(-1)?.findings ?? observations.filter(active);
+    result[round] = { experiments: rows[0]?.experiments, planVersion, plans: selected,
       missing: selected.length ? [...expected].filter(r => !started.has(r)) : null,
       unexpected: selected.length ? [...started].filter(r => !expected.has(r)) : null,
       checks: stats(checks), total: stats(rows),
@@ -95,5 +111,6 @@ export function breakdown(turns, observations, { plans = [], maps = [] }, estima
       critical_path: criticalPath(rows), findings: findings(current),
       late_findings: versions.length ? [...late.values()] : null,
       revalidation_cost: rows.every(r => r.phase) ? stats(extra) : null };
-  });
+  }
+  return result;
 }

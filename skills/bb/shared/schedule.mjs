@@ -5,7 +5,7 @@ export function ordered(roles) {
 }
 
 export function selection({ applicable, previous, changed = [], findings = [], contract,
-  authorization, ui, requested = [], object, round }) {
+  authorization, ui, requested = [], object, round, planVersion = 0 }) {
   const reasons = new Map();
   function add(role, why) {
     if (!reasons.has(role)) reasons.set(role, new Set());
@@ -22,7 +22,7 @@ export function selection({ applicable, previous, changed = [], findings = [], c
   for (const role of changed) add(role, 'changed');
   for (const row of findings) {
     if (row.open && row.disposition === 'required' && !row.duplicate && !row.duplicateOf)
-      for (const role of row.directions) add(role, 'required:' + (row.id ?? row.key ?? 'unknown'));
+      for (const role of row.directions) add(role, 'required:' + (row.id || row.previousId || row.key || 'unknown'));
   }
   if (contract) add('spec', 'contract');
   if (authorization) add('security', 'authorization');
@@ -35,7 +35,7 @@ export function selection({ applicable, previous, changed = [], findings = [], c
     trigger_reason: queue.includes(role) ? [...reasons.get(role)] :
       [applicable.includes(role) ? 'unaffected' : 'inapplicable'],
   }));
-  return { object, round, queue, decisions };
+  return { object, round, planVersion, queue, decisions };
 }
 
 export function modes(config = {}, overrides = {}) {
@@ -50,7 +50,7 @@ export function modes(config = {}, overrides = {}) {
   return flags;
 }
 
-// Pure dispatcher. The coordinator persists the input after each transition.
+// Pure dispatcher. Only advance() changes the state on completion.
 export function dispatch({ queue, limit, experiments, versions, current, running = [], done = [], reports = [], substantive = [],
   blocked = [], revision = 0, reviewedRevision = -1, late = false }) {
   if (!Number.isSafeInteger(limit) || limit < 1 || !queue.length) throw Error('Invalid schedule');
@@ -71,14 +71,69 @@ export function dispatch({ queue, limit, experiments, versions, current, running
         reports.some(role => queue.includes(role) && substantive.includes(role)) &&
         running.some(role => pending.includes(role))) offer('prevalidate');
     pending.forEach(offer);
-  } else {
-    if (!active('prevalidate')) offer('validate');
+  } else if (!active('prevalidate')) {
+    offer('validate');
     if (parallel) offer('prepare');
-    if (!active('prevalidate') && done.includes('validate') && (!parallel || done.includes('prepare'))) {
+    if (done.includes('validate') && (!parallel || done.includes('prepare'))) {
       if (late) offer('revalidate:' + revision);
       else if (reviewedRevision !== revision) offer('assemble:' + revision);
       else if (!running.length) return { status: 'READY', jobs };
     }
   }
   return { status: jobs.length ? 'START' : 'WAIT', jobs };
+}
+
+function initialState({ queue, limit, experiments, versions, round = 1, planVersion = 0,
+  running = [], done = [], reports = [], substantive = [], blocked = [],
+  revision = 0, reviewedRevision = -1, late = false }) {
+  return { queue: ordered(queue), limit, experiments, versions, round, planVersion,
+    running, done, reports, substantive, blocked, revision, reviewedRevision, late };
+}
+
+const reviewerJob = job => job === 'prepare' || job.startsWith('assemble:');
+
+function complete(state, { round, planVersion, job, status, candidates = false }) {
+  if (state.round !== round || state.planVersion !== planVersion) return;
+  // The publication gate can return a new candidate after the assembly was accepted.
+  const publishing = job === 'publish:' + state.revision && state.reviewedRevision === state.revision;
+  if (!publishing && !state.running.includes(job)) return;
+  if (!['DONE', 'BLOCKED'].includes(status) || typeof candidates !== 'boolean') throw Error('Invalid result');
+  state.running = state.running.filter(name => name !== job);
+  if (status === 'BLOCKED') {
+    state.blocked.push(job);
+    return;
+  }
+  if (publishing) {
+    if (candidates) state.late = true;
+    return;
+  }
+  if (state.queue.includes(job)) {
+    state.reports.push(job);
+    if (candidates) state.substantive.push(job);
+    return;
+  }
+  state.done.push(job);
+  if (reviewerJob(job)) {
+    if (candidates) state.late = true;
+    else if (job !== 'prepare') state.reviewedRevision = state.revision;
+  } else if (job.startsWith('revalidate:')) {
+    state.revision++;
+    state.late = false;
+  }
+}
+
+// Returned jobs already occupy slots. Replaying a checkpoint never schedules them twice.
+export function advance(input) {
+  const state = structuredClone(input.state ?? initialState(input));
+  if (!Number.isSafeInteger(state.round) || state.round < 1 || ![0, 1].includes(state.planVersion))
+    throw Error('Invalid round or plan version');
+  if (input.event) complete(state, input.event);
+  const result = dispatch({ ...state, current: input.current });
+  if (result.status === 'REPLAN') {
+    if (state.planVersion) return { status: 'BLOCKED', jobs: [], state };
+    return { ...result, nextPlanVersion: 1, state };
+  }
+  const checkJob = state.done.some(reviewerJob) ? null : result.jobs.find(reviewerJob) ?? null;
+  state.running.push(...result.jobs);
+  return { ...result, checkJob, state };
 }

@@ -1,5 +1,6 @@
 import { selection } from './schedule.mjs';
-import { breakdown } from './breakdown.mjs';
+import { breakdown, planVersions } from './breakdown.mjs';
+import { normalizeFinding } from './findings.mjs';
 
 export function plan(input) {
   return selection(input).queue;
@@ -25,6 +26,16 @@ export function estimate(turns, rates) {
 }
 
 export function statistics(observations, turns, reads = [], rates = {}, changes = [], context = {}) {
+  const unique = new Map();
+  for (const [index, row] of turns.entries()) {
+    if (row.type && row.type !== 'turn') continue;
+    unique.set(row.turn ? row.thread + '/' + row.turn : index, row);
+  }
+  turns = [...unique.values()];
+  const latest = planVersions(turns, observations, context);
+  const observedCount = observations.length;
+  observations = observations.filter(row => (row.planVersion ?? 0) === latest.get(row.round))
+    .map(row => normalizeFinding(row));
   const bindings = new Map(observations.filter(row => row.id && row.key).map(row => [row.key, row.id]));
   const groups = Object.groupBy(observations, row => row.id ?? bindings.get(row.key) ?? row.key);
   const required = Object.values(groups).filter(group => group.some(row =>
@@ -45,12 +56,6 @@ export function statistics(observations, turns, reads = [], rates = {}, changes 
       overlap[pair] = (overlap[pair] ?? 0) + 1;
     }
   }
-  const unique = new Map();
-  for (const [index, row] of turns.entries()) {
-    if (row.type && row.type !== 'turn') continue;
-    unique.set(row.turn ? row.thread + '/' + row.turn : index, row);
-  }
-  turns = [...unique.values()];
   const spans = turns.map(row => [row.start, row.end]).sort(([a], [b]) => a - b);
   let unionMs = 0;
   let last = 0;
@@ -74,12 +79,12 @@ export function statistics(observations, turns, reads = [], rates = {}, changes 
       group[field] = group[field] !== null && Number.isSafeInteger(row[field]) ? group[field] + row[field] : null;
     }
   }
-  const details = breakdown(turns, observations, context, rows => estimate(rows, rates));
+  const details = breakdown(turns, observations, context, rows => estimate(rows, rates), latest);
   const compactions = turns.length && turns.every(row => Number.isSafeInteger(row.context_compactions))
     ? turns.reduce((n, row) => n + row.context_compactions, 0) : null;
   return {
     breakdown: details,
-    observed: { observations: observations.length, turns: turns.length, reads: reads.length },
+    observed: { observations: observedCount, turns: turns.length, reads: reads.length },
     estimated: { cost, fix: estimate(turns.filter(row => row.stage === 'fix'), rates),
       usdPerRequired: cost && required.length ? cost.usd / required.length : null },
     calculated: {

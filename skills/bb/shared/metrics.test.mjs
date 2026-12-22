@@ -84,6 +84,43 @@ test('report restores sanitized reasons, revisions and phase without raw content
   assert.equal(JSON.stringify([data, report]).includes('PRIVATE'), false);
 });
 
+test('a replan isolates coverage and maps, including before the first new measurement', () => {
+  const deps = { env, load: () => first };
+  const plan = { object: 'app/57', round: 1, queue: ['lean'], decisions: [] };
+  const issue = { key: 'old', primary: 'LEAN', verdict: 'confirmed', disposition: 'required' };
+  const old = collect({ run: 1, plans: [plan], tasks: [task], round: 1, findings: { lean: ['confirmed'] },
+    maps: [{ round: 1, findings: [issue] }] }, deps);
+  const current = { ...plan, planVersion: 1 };
+  const inputs = { run: 1, records: old.added, report: true, plans: [current] };
+  const pending = collect(inputs, deps).breakdown[1];
+  assert.deepEqual(pending.missing, ['lean']);
+  assert.deepEqual(pending.findings, {});
+  assert.equal(pending.late_findings, null);
+  assert.equal(pending.total.attempts, 1);
+  assert.equal(pending.checks.attempts, 0);
+  const carry = { ...issue, key: 'current', id: 'LEAN-0003', history: 'carryover' };
+  const next = collect({ ...inputs, tasks: [{ ...task, planVersion: 1, thread: 'thr_new' }],
+    maps: [{ round: 1, planVersion: 1, findings: [carry] },
+      { round: 1, planVersion: 1, findings: [carry, { ...issue, key: 'late' }] }] }, deps);
+  const report = collect({ run: 1, records: [...old.added, ...next.added], report: true }, deps);
+  const active = report.breakdown[1];
+  assert.equal(active.planVersion, 1);
+  assert.deepEqual(active.missing, []);
+  assert.equal(active.checks.attempts, 1);
+  assert.equal(active.total.attempts, 2);
+  assert.equal(report.total.totalTokens, 220);
+  assert.equal(report.checks.find(c => c.planVersion === 1).findings, null);
+  assert.deepEqual(active.late_findings.map(x => x.key), ['late']);
+  assert.deepEqual(active.findings.LEAN.required, { count: 2, fresh: 1, carried: 1 });
+});
+
+test('an unmeasured plan still reports missing directions', () => {
+  const plans = [{ object: 'app/57', round: 1, queue: ['lean'], decisions: [] }];
+  const result = collect({ run: 1, plans, report: true, tasks: [task] }, { env, load: () => [] });
+  assert.deepEqual(result.breakdown[1].missing, ['lean']);
+  assert.equal(result.total, null);
+});
+
 test('raw bb pages use seq, discard messages and use total instead of last', () => {
   const page = Array.from({ length: 200 }, (_, i) => ({
     threadId: 'thr_one', seq: i * 2 + 1, type: 'item/completed', data: { text: 'PRIVATE' },

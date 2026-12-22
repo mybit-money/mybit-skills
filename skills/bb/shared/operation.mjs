@@ -1,4 +1,4 @@
-import { modes, dispatch, selection } from './schedule.mjs';
+import { modes, advance, selection } from './schedule.mjs';
 import { readFileSync } from 'node:fs';
 import { startRun, record, policy, checkpoint, consent } from './runs.mjs';
 import { reserve, syncLocal } from './archive.mjs';
@@ -11,7 +11,7 @@ const commands = {
   consent: () => consent(input),
   schedule: () => {
     const saved = input.manifest && JSON.parse(readFileSync(input.manifest, 'utf8'));
-    return dispatch({ ...input, limit: input.config?.max_parallel ?? input.limit,
+    return advance({ ...input, limit: input.config?.max_parallel ?? input.limit,
       experiments: saved?.experiments ?? modes(input.config, input.overrides) });
   },
   start: () => startRun(input.config.archive?.enabled ? input.config.archive.repo ?? input.root : input.root, input),
