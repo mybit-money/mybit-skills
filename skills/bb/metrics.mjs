@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -6,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 
 const counters = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningOutputTokens'];
 const dimensions = ['correctness', 'spec', 'standards', 'lean', 'security', 'performance', 'ui', 'tests'];
+const entrySkills = ['bb-review', 'bb-orchestrate'];
 const verdicts = ['confirmed', 'false-positive', 'duplicate', 'needs-evidence', 'owner-decision'];
 const integer = n => Number.isSafeInteger(n) && n >= 0;
 const fields = (keys, fn) => Object.fromEntries(keys.map(key => [key, fn(key)]));
@@ -87,7 +89,7 @@ export function summarize(records) {
   const turns = new Map(), findings = new Map();
   for (const row of records) {
     if (row.type === 'findings') findings.set(row.round, row.counts);
-    else turns.set(row.thread + '/' + row.turn, row);
+    else if (row.type !== 'skills') turns.set(row.thread + '/' + row.turn, row);
   }
   const rows = [...turns.values()];
   if (!rows.length) return { total: null, stages: [], checks: [] };
@@ -120,6 +122,51 @@ function label(value) {
   return value;
 }
 
+function configSnapshot(config) {
+  if (!config) return null;
+  const identifier = value => typeof value === 'string' && /^[a-zA-Z0-9._:/-]{1,128}$/.test(value) ? value : null;
+  const execution = role => fields(['provider', 'model', 'reasoning'], key => identifier(role?.[key]));
+  const limit = key => integer(config[key]) && config[key] > 0 ? config[key] : null;
+  return {
+    ...fields(['defaults', 'worker', 'reviewer', 'validator'], key => execution(config[key])),
+    dimensions: fields(dimensions, key => execution(config.dimensions?.[key])),
+    max_parallel: limit('max_parallel'),
+    max_fix_rounds: limit('max_fix_rounds'),
+    metrics: fields(['enabled', 'show_summary', 'show_breakdown', 'save_history', 'publish_to_pr'], key =>
+      typeof config.metrics?.[key] === 'boolean' ? config.metrics[key] : null),
+  };
+}
+
+function skillsVersion({ entrypoint, entrySkill, prompt, effectiveConfig }) {
+  const git = (...args) => execFileSync('git', args, {
+    cwd: import.meta.dirname, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+  }).trim();
+  const sha256 = content => createHash('sha256').update(content).digest('hex');
+  const hash = path => {
+    try { return sha256(readFileSync(path)); }
+    catch { return null; }
+  };
+  const local = fields(entrySkills, name => hash(join(import.meta.dirname, name, 'SKILL.md')));
+  const entrySha256 = entrypoint ? hash(entrypoint) : null;
+  const skill = entrySkills.includes(entrySkill) ? entrySkill : null;
+  const version = {
+    branch: null, commit: null, dirty: null, local, entrySha256,
+    entrySkill: skill,
+    entryMatchesLocal: entrySha256 && local[skill] ? entrySha256 === local[skill] : null,
+    prompts: {
+      requestSha256: typeof prompt === 'string' ? sha256(prompt) : null,
+      localExamplesSha256: hash(join(import.meta.dirname, '..', '..', 'prompts', 'bb-openspec.md')),
+    },
+    effectiveConfig: configSnapshot(effectiveConfig),
+  };
+  try {
+    version.commit = git('rev-parse', 'HEAD');
+    version.branch = git('branch', '--show-current') || null;
+    version.dirty = !!git('status', '--porcelain', '--untracked-files=normal');
+  } catch { /* Missing Git metadata must not block token collection. */ }
+  return version;
+}
+
 export function collect(input, { load = readEvents, home = homedir(), env = process.env } = {}) {
   if (input.enabled === false) return { disabled: true };
   const { run, tasks = [], findings, round, save_history = false } = input;
@@ -141,6 +188,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     records.push(row);
     added.push(row);
   };
+  if (input.start && !records.length) append({ type: 'skills', skills: skillsVersion(input) });
   for (const task of tasks) {
     const { thread, stage, round, role } = task;
     if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) ||
@@ -166,6 +214,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
   }
   const result = { added, unavailable, history: save_history && records.length ? file : null };
   if (input.report) {
+    result.skills = records.find(r => r.type === 'skills')?.skills ?? null;
     const { total, stages, checks } = summarize(records);
     if (input.show_summary !== false) Object.assign(result, { total, stages, elapsedMs: Date.now() - run });
     if (input.show_breakdown !== false) result.checks = checks;

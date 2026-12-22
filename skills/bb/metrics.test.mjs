@@ -1,11 +1,59 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { collect, measure, readEvents, summarize } from './metrics.mjs';
 
 const env = { BB_THREAD_ID: 'thr_parent', BB_PROJECT_ID: 'proj_test' };
+
+test('run snapshot is retained once and never counted as a turn', () => {
+  const input = { run: 42, start: true, report: true };
+  const start = collect({ ...input, entrySkill: 'bb-review',
+    entrypoint: join(import.meta.dirname, 'bb-review', 'SKILL.md') }, { env });
+  assert.equal(start.total, null);
+  assert.match(start.skills.entrySha256, /^[a-f0-9]{64}$/);
+  assert.equal(start.skills.entrySha256, start.skills.local['bb-review']);
+  assert.equal(start.skills.entryMatchesLocal, true);
+  const retry = collect({ ...input, records: start.added }, { env });
+  assert.deepEqual(retry.skills, start.skills);
+  assert.deepEqual(retry.added, []);
+  assert.equal(collect({ run: 42, report: true }, { env }).skills, null);
+});
+
+test('snapshot detects a different entrypoint and persists only prompt hashes and supported settings', t => {
+  const home = mkdtempSync(join(tmpdir(), 'bb-metrics-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const entrypoint = join(home, 'SKILL.md');
+  writeFileSync(entrypoint, 'Different entry instructions');
+  const prompt = 'PRIVATE request';
+  const config = {
+    worker: { model: 'test-model', token: 'PRIVATE' },
+    dimensions: { spec: { reasoning: 'high' }, custom: { model: 'PRIVATE' } },
+    metrics: { save_history: true, token: 'PRIVATE' },
+    max_parallel: 2,
+    skills_root: 'PRIVATE',
+  };
+  const start = collect({ run: 42, start: true, save_history: true, entrySkill: 'bb-review',
+    entrypoint, prompt, effectiveConfig: config }, { env, home });
+  const history = readFileSync(start.history, 'utf8');
+  assert.equal(history.includes('PRIVATE'), false);
+  assert.equal(history.includes('Different entry instructions'), false);
+  const { skills } = collect({ run: 42, report: true, save_history: true }, { env, home });
+  assert.equal(skills.entryMatchesLocal, false);
+  assert.equal(skills.prompts.requestSha256, createHash('sha256').update(prompt).digest('hex'));
+  assert.match(skills.prompts.localExamplesSha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(skills.effectiveConfig.worker, { provider: null, model: 'test-model', reasoning: null });
+  assert.equal(skills.effectiveConfig.dimensions.spec.reasoning, 'high');
+  assert.equal(skills.effectiveConfig.max_parallel, 2);
+  assert.equal(skills.effectiveConfig.metrics.save_history, true);
+  const missing = collect({ run: 43, start: true, report: true, entrySkill: 'bb-review',
+    entrypoint: join(home, 'missing.md') }, { env }).skills;
+  assert.equal(missing.entryMatchesLocal, null);
+  assert.equal(missing.prompts.requestSha256, null);
+  assert.equal(missing.effectiveConfig, null);
+});
 const task = { thread: 'thr_one', provider: 'codex', role: 'lean', round: 1, stage: 'review' };
 function turn(id, start, end, total, session = 'one') {
   return [
