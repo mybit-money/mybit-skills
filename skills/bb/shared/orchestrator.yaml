@@ -30,3 +30,6 @@ artifacts:
 archive:
   enabled: false
   repo: null
+experiments:
+  parallel_reviewer: false
+  early_validator: false

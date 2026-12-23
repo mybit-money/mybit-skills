@@ -11,7 +11,7 @@ const env = { BB_THREAD_ID: 'thr_parent', BB_PROJECT_ID: 'proj_test' };
 test('run snapshot is retained once and never counted as a turn', () => {
   const input = { run: 42, start: true, report: true };
   const start = collect({ ...input, entrySkill: 'bb-review',
-    entrypoint: join(import.meta.dirname, 'bb-review', 'SKILL.md') }, { env });
+    entrypoint: join(import.meta.dirname, '..', 'bb-review', 'SKILL.md') }, { env });
   assert.equal(start.total, null);
   assert.match(start.skills.entrySha256, /^[a-f0-9]{64}$/);
   assert.equal(start.skills.entrySha256, start.skills.local['bb-review']);
@@ -67,6 +67,59 @@ const first = turn('a', 100, 400, { totalTokens: 110, inputTokens: 100, cachedIn
   outputTokens: 10, reasoningOutputTokens: 3 });
 const second = turn('b', 500, 700, { totalTokens: 160, inputTokens: 140, cachedInputTokens: 80,
   outputTokens: 20, reasoningOutputTokens: 7 });
+
+test('report restores sanitized reasons, revisions and phase without raw content', () => {
+  const deps = { env: { BB_THREAD_ID: 'thr_parent' }, load: () => first };
+  const row = { key: 'r1', primary: 'REV', verdict: 'confirmed', disposition: 'required', title: 'PRIVATE' };
+  const plans = [{ object: 'app/57', round: 1, queue: ['lean'], decisions: [
+    { role: 'lean', selected: true, trigger_reason: ['initial'], text: 'PRIVATE' }
+  ] }];
+  const data = collect({ run: 1, plans, maps: [{ round: 1, findings: [] }, { round: 1, findings: [row] }],
+    tasks: [{ ...task, ready: 90, dependencies: [], wait_reason: 'slot' }] }, deps);
+  const report = collect({ run: 1, records: data.added, report: true }, deps);
+  assert.equal(report.breakdown[1].late_findings[0].key, 'r1');
+  assert.equal(report.breakdown[1].waits.slot, 10);
+  assert.deepEqual(report.breakdown[1].plans[0].decisions[0].trigger_reason, ['initial']);
+  assert.equal(report.total.totalTokens, 110);
+  assert.equal(JSON.stringify([data, report]).includes('PRIVATE'), false);
+});
+
+test('a replan isolates coverage and maps, including before the first new measurement', () => {
+  const deps = { env, load: () => first };
+  const plan = { object: 'app/57', round: 1, queue: ['lean'], decisions: [] };
+  const issue = { key: 'old', primary: 'LEAN', verdict: 'confirmed', disposition: 'required' };
+  const old = collect({ run: 1, plans: [plan], tasks: [task], round: 1, findings: { lean: ['confirmed'] },
+    maps: [{ round: 1, findings: [issue] }] }, deps);
+  const current = { ...plan, planVersion: 1 };
+  const inputs = { run: 1, records: old.added, report: true, plans: [current] };
+  const pending = collect(inputs, deps).breakdown[1];
+  assert.deepEqual(pending.missing, ['lean']);
+  assert.deepEqual(pending.findings, {});
+  assert.equal(pending.late_findings, null);
+  assert.equal(pending.total.attempts, 1);
+  assert.equal(pending.checks.attempts, 0);
+  const carry = { ...issue, key: 'current', id: 'LEAN-0003', history: 'carryover' };
+  const next = collect({ ...inputs, tasks: [{ ...task, planVersion: 1, thread: 'thr_new' }],
+    maps: [{ round: 1, planVersion: 1, findings: [carry] },
+      { round: 1, planVersion: 1, findings: [carry, { ...issue, key: 'late' }] }] }, deps);
+  const report = collect({ run: 1, records: [...old.added, ...next.added], report: true }, deps);
+  const active = report.breakdown[1];
+  assert.equal(active.planVersion, 1);
+  assert.deepEqual(active.missing, []);
+  assert.equal(active.checks.attempts, 1);
+  assert.equal(active.total.attempts, 2);
+  assert.equal(report.total.totalTokens, 220);
+  assert.equal(report.checks.find(c => c.planVersion === 1).findings, null);
+  assert.deepEqual(active.late_findings.map(x => x.key), ['late']);
+  assert.deepEqual(active.findings.LEAN.required, { count: 2, fresh: 1, carried: 1 });
+});
+
+test('an unmeasured plan still reports missing directions', () => {
+  const plans = [{ object: 'app/57', round: 1, queue: ['lean'], decisions: [] }];
+  const result = collect({ run: 1, plans, report: true, tasks: [task] }, { env, load: () => [] });
+  assert.deepEqual(result.breakdown[1].missing, ['lean']);
+  assert.equal(result.total, null);
+});
 
 test('raw bb pages use seq, discard messages and use total instead of last', () => {
   const page = Array.from({ length: 200 }, (_, i) => ({

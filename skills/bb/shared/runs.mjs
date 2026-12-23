@@ -1,3 +1,4 @@
+import { modes } from './schedule.mjs';
 import { mkdirSync, writeFileSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -37,8 +38,9 @@ function unique(parent, stem, extension, content) {
   }
 }
 
-export function startRun(root, { config, thread, change, time = Date.now() }) {
+export function startRun(root, { config, thread, change, run, overrides, time = Date.now() }) {
   const settings = policy(config);
+  const experiments = modes(config, overrides);
   if (!settings.local) return null;
   if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread)) throw Error('Invalid thread');
   const { prefix, iso } = timestamp(time);
@@ -47,7 +49,8 @@ export function startRun(root, { config, thread, change, time = Date.now() }) {
   mkdirSync(runs, { recursive: true, mode: 0o700 });
   const dir = unique(runs, stem, '');
   const manifest = join(dir, prefix + '_manifest.json');
-  const state = { version: 2, thread, change, created: iso, settings, files: [],
+  const state = { version: 2, run: run ?? stem, experiments, thread, change, created: iso, settings, files: [],
+    registryRepo: settings.sync ? root : undefined,
     verdict: 'PENDING', publication: 'PENDING', sync: settings.sync ? 'PENDING' : 'OFF' };
   writeFileSync(manifest, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
   return manifest;
@@ -63,7 +66,7 @@ export function record(manifest, input, time = Date.now()) {
   if (input.kind === 'metrics' && !settings.history) return null;
   const data = input.kind === 'config' ? configSnapshot(input.content) : input.content;
   if (input.kind !== 'config' && !settings.history &&
-      /"(?:totalTokens|cachedInputTokens|inputTokens|outputTokens|reasoningOutputTokens|wallMs|agentMs|tokensPerRequired|metrics)"\s*:|\d+\s*(?:токен[а-я]*|tokens?\b)/iu.test(JSON.stringify(data))) {
+      /"(?:totalTokens|cachedInputTokens|inputTokens|outputTokens|reasoningOutputTokens|wallMs|agentMs|tokensPerRequired|metrics|peak_context|queue_wait_ms|average_context|model_calls|uncached_input|critical_path|context_compactions|revalidation_cost)"\s*:|\d+\s*(?:токен[а-я]*|tokens?\b)/iu.test(JSON.stringify(data))) {
     throw Error('Remove metrics before saving');
   }
   const { prefix, iso } = timestamp(time);
@@ -100,6 +103,10 @@ export function checkpoint(manifest, input, synchronize) {
   const state = JSON.parse(readFileSync(manifest, 'utf8'));
   state.verdict = input.verdict ?? state.verdict;
   state.publication = input.publication ?? state.publication;
+  if (!synchronize) {
+    replace(manifest, state);
+    return { sync: state.sync, commit: state.commit };
+  }
   state.sync = state.settings.sync ? 'PENDING' : 'OFF';
   replace(manifest, state);
   if (!state.settings.sync) return { sync: 'OFF' };
@@ -109,4 +116,22 @@ export function checkpoint(manifest, input, synchronize) {
   state.commit = result.commit ?? state.commit;
   replace(manifest, state);
   return result;
+}
+
+const scope = 'mybit-money/mybit-review:data:registry-v1';
+
+export function consent({ manifest, run, decision, reference, repo }) {
+  const state = JSON.parse(readFileSync(manifest, 'utf8'));
+  if (!state.settings.sync || !run || state.run !== run || (repo && repo !== state.registryRepo))
+    throw Error('Wrong registry scope');
+  if (decision) {
+    if (!['granted', 'denied', 'revoked', 'closed', 'blocked'].includes(decision) ||
+        state.registry?.decision === 'closed' ||
+        typeof reference !== 'string' || !reference.trim()) throw Error('Invalid registry decision');
+    state.registry = { run, scope, decision, reference, at: new Date().toISOString() };
+    replace(manifest, state);
+  }
+  const record = state.registry;
+  const allowed = record?.decision === 'granted' && record.run === run && record.scope === scope;
+  return { allowed, record, scope };
 }

@@ -1,3 +1,8 @@
+import { telemetry } from './context.mjs';
+import { normalizeFinding } from './findings.mjs';
+import { breakdown } from './breakdown.mjs';
+import { estimate } from './review.mjs';
+import { modes } from './schedule.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -10,6 +15,7 @@ const dimensions = ['correctness', 'spec', 'standards', 'lean', 'security', 'per
 const entrySkills = ['bb-review', 'bb-orchestrate'];
 const verdicts = ['confirmed', 'false-positive', 'duplicate', 'needs-evidence', 'owner-decision'];
 const integer = n => Number.isSafeInteger(n) && n >= 0;
+const planKey = row => row.round + '/' + (row.planVersion ?? 0);
 const fields = (keys, fn) => Object.fromEntries(keys.map(key => [key, fn(key)]));
 
 function snapshot(usage) {
@@ -88,8 +94,8 @@ function stats(rows) {
 export function summarize(records) {
   const turns = new Map(), findings = new Map();
   for (const row of records) {
-    if (row.type === 'findings') findings.set(row.round, row.counts);
-    else if (row.type !== 'skills') turns.set(row.thread + '/' + row.turn, row);
+    if (row.type === 'findings') findings.set(planKey(row), row.counts);
+    else if (!row.type || row.type === 'turn') turns.set(row.thread + '/' + row.turn, row);
   }
   const rows = [...turns.values()];
   if (!rows.length) return { total: null, stages: [], checks: [] };
@@ -97,11 +103,12 @@ export function summarize(records) {
   for (const group of Object.values(Object.groupBy(rows, r => r.stage + '/' + r.round))) {
     const { stage, round } = group[0];
     stages.push({ stage, round, ...stats(group) });
-    const byRole = Object.groupBy(group, r => r.role);
-    for (const [role, tasks] of Object.entries(byRole)) {
+    const byRole = Object.groupBy(group, r => r.role + '/' + (r.planVersion ?? 0));
+    for (const tasks of Object.values(byRole)) {
+      const { role, planVersion = 0 } = tasks[0];
       const models = [...new Set(tasks.map(r => [r.provider, r.model, r.reasoning].join('/')))];
-      const results = stage === 'review' && findings.get(round)?.[role];
-      checks.push({ stage, round, role, models, ...stats(tasks), findings: results || null });
+      const results = stage === 'review' && findings.get(planKey(tasks[0]))?.[role];
+      checks.push({ stage, round, planVersion, role, models, ...stats(tasks), findings: results || null });
     }
   }
   return { total: stats(rows), stages, checks };
@@ -130,6 +137,7 @@ export function configSnapshot(config) {
   return {
     ...fields(['defaults', 'worker', 'reviewer', 'validator'], key => execution(config[key])),
     dimensions: fields(dimensions, key => execution(config.dimensions?.[key])),
+    experiments: modes(config),
     max_parallel: limit('max_parallel'),
     max_fix_rounds: limit('max_fix_rounds'),
     metrics: fields(['enabled', 'show_summary', 'show_breakdown', 'save_history', 'publish_to_pr'], key =>
@@ -146,7 +154,7 @@ function skillsVersion({ entrypoint, entrySkill, prompt, effectiveConfig }) {
     try { return sha256(readFileSync(path)); }
     catch { return null; }
   };
-  const local = fields(entrySkills, name => hash(join(import.meta.dirname, name, 'SKILL.md')));
+  const local = fields(entrySkills, name => hash(join(import.meta.dirname, '..', name, 'SKILL.md')));
   const entrySha256 = entrypoint ? hash(entrypoint) : null;
   const skill = entrySkills.includes(entrySkill) ? entrySkill : null;
   const version = {
@@ -155,7 +163,7 @@ function skillsVersion({ entrypoint, entrySkill, prompt, effectiveConfig }) {
     entryMatchesLocal: entrySha256 && local[skill] ? entrySha256 === local[skill] : null,
     prompts: {
       requestSha256: typeof prompt === 'string' ? sha256(prompt) : null,
-      localExamplesSha256: hash(join(import.meta.dirname, '..', '..', 'prompts', 'bb-openspec.md')),
+      localExamplesSha256: hash(join(import.meta.dirname, '..', '..', '..', 'prompts', 'bb-openspec.md')),
     },
     effectiveConfig: configSnapshot(effectiveConfig),
   };
@@ -167,6 +175,27 @@ function skillsVersion({ entrypoint, entrySkill, prompt, effectiveConfig }) {
   return version;
 }
 
+// Persist only the structured identifiers needed to replay a report.
+function evidence(input) {
+  const plans = (input.plans ?? []).map(({ object, round, planVersion = 0, queue, decisions }) => ({
+    object: label(object?.replace('#', '/')), round, planVersion, queue: queue.map(label),
+    decisions: decisions.map(({ role, selected, trigger_reason }) => ({
+      role: label(role), selected: selected === true, trigger_reason: trigger_reason.map(label)
+    }))
+  }));
+  const maps = (input.maps ?? []).map(({ round, planVersion = 0, findings }) => ({
+    round, planVersion, findings: findings.map(item => {
+      const row = normalizeFinding(item);
+      return { carried: row.carried === true, ...fields(
+        ['key', 'primary', 'verdict', 'disposition', 'previousId', 'duplicateOf', 'id'],
+        key => row[key] ? label(row[key]) : null) };
+    })
+  }));
+  if ([...plans, ...maps].some(row => !integer(row.round) || !integer(row.planVersion)))
+    throw Error('Invalid evidence round or plan version');
+  return { plans, maps };
+}
+
 export function collect(input, { load = readEvents, home = homedir(), env = process.env } = {}) {
   if (input.enabled === false) return { disabled: true };
   const { run, tasks = [], findings, round, save_history = false } = input;
@@ -175,6 +204,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     throw Error('Invalid coordinator, run or history setting');
   }
   const file = join(home, '.bb', 'thread-storage', parent, 'review-metrics', run + '.jsonl');
+  const experiments = modes(input.effectiveConfig, input.overrides);
   const records = save_history
     ? (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(s => JSON.parse(s)) : [])
     : [...(input.records ?? [])];
@@ -188,10 +218,19 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     records.push(row);
     added.push(row);
   };
-  if (input.start && !records.length) append({ type: 'skills', skills: skillsVersion(input) });
+  if (input.start && !records.length) append({ type: 'skills', experiments, skills: skillsVersion(input) });
+  const saved = records.find(r => r.type === 'skills')?.experiments ?? experiments;
+  const snapshots = records.filter(r => r.type === 'evidence').map(r => r.value);
+  if (input.plans?.length || input.maps?.length) {
+    const value = evidence(input);
+    if (!snapshots.some(row => JSON.stringify(row) === JSON.stringify(value))) {
+      append({ type: 'evidence', value });
+      snapshots.push(value);
+    }
+  }
   for (const task of tasks) {
-    const { thread, stage, round, role } = task;
-    if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) ||
+    const { thread, stage, round, role, planVersion = 0 } = task;
+    if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) || !integer(planVersion) ||
         !['implementation', 'review', 'fix'].includes(stage) ||
         ![...dimensions, 'worker', 'reviewer', 'validator'].includes(role)) throw Error('Invalid task');
     try {
@@ -199,7 +238,17 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
       const sample = measure(load(thread), previous);
       if (!sample) { unavailable.push({ thread, role, reason: 'no completed turn' }); continue; }
       if (previous.some(r => r.turn === sample.turn)) continue;
-      append({ type: 'turn', stage, round, role, thread, ...sample, provider: label(task.provider),
+      const phase = task.phase ?? (dimensions.includes(role) ? 'check' : stage === 'review' ? role : stage);
+      const ready = integer(task.ready) && task.ready <= sample.start ? task.ready : null;
+      const attempt = records.filter(r => r.type === 'turn' && planKey(r) === planKey(task) &&
+        r.role === role && r.phase === phase).length + 1;
+      const { inputTokens: count, cachedInputTokens: cache } = sample.tokens;
+      append({ type: 'turn', experiments: saved, planVersion, phase: label(phase), attempt,
+        ready, queue_wait_ms: ready === null ? null : sample.start - ready,
+        wait_reason: task.wait_reason ? label(task.wait_reason) : null,
+        dependencies: Array.isArray(task.dependencies) ? task.dependencies.map(label) : null,
+        uncached_input: integer(count) && integer(cache) && count >= cache ? count - cache : null,
+        ...telemetry(sample), stage, round, role, thread, ...sample, provider: label(task.provider),
         model: label(sample.model ?? task.model), reasoning: label(sample.reasoning ?? task.reasoning) });
     } catch (error) {
       // Errors from bb may contain raw log content. Expose only the code.
@@ -207,17 +256,25 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     }
   }
   if (findings) {
-    if (!integer(round)) throw Error('Missing validator round');
+    const { planVersion = 0 } = input;
+    if (!integer(round) || !integer(planVersion)) throw Error('Invalid validator round or plan version');
     const counts = countsByRole(findings);
-    const prev = records.findLast(r => r.type === 'findings' && r.round === round);
-    if (JSON.stringify(prev?.counts) !== JSON.stringify(counts)) append({ type: 'findings', round, counts });
+    const prev = records.findLast(r => r.type === 'findings' && planKey(r) === planKey(input));
+    if (JSON.stringify(prev?.counts) !== JSON.stringify(counts)) append({ type: 'findings', round, planVersion, counts });
   }
   const result = { added, unavailable, history: save_history && records.length ? file : null };
   if (input.report) {
     result.skills = records.find(r => r.type === 'skills')?.skills ?? null;
     const { total, stages, checks } = summarize(records);
     if (input.show_summary !== false) Object.assign(result, { total, stages, elapsedMs: Date.now() - run });
-    if (input.show_breakdown !== false) result.checks = checks;
+    if (input.show_breakdown !== false) {
+      result.checks = checks;
+      const turns = records.filter(r => r.type === 'turn');
+      const plans = new Map();
+      for (const plan of snapshots.flatMap(row => row.plans)) plans.set(planKey(plan) + '/' + plan.object, plan);
+      const details = { plans: [...plans.values()], maps: snapshots.flatMap(row => row.maps) };
+      result.breakdown = breakdown(turns, [], details, rows => estimate(rows, input.rates ?? {}));
+    }
   }
   return result;
 }

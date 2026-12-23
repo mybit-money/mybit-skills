@@ -51,6 +51,28 @@ test('publication gate requires coverage, current SHA and validation', () => {
   assert.equal(publicationGate({ ...input, base: 'c', shifts: 1 }), 'BLOCKED');
 });
 
+test('one prior ID links the original, duplicates and replies without turning fresh IDs into carryovers', () => {
+  const row = { key: 'carry', primary: 'CORR', verdict: 'confirmed', disposition: 'required' };
+  const id = 'CORR-0021';
+  for (const prior of [{ id, history: 'carryover' }, { previousId: id }]) {
+    const [round] = reconcile([{
+      round: 2, findings: [{ ...row, ...prior }, { key: 'dup', duplicateOf: 'carry' },
+        { ...row, key: 'new', id: 'CORR-0022' }],
+      resolutions: [{ key: 'carry' }], publications: [{ key: 'dup' }],
+    }]);
+    assert.equal(round.findings[0].previousId, id);
+    for (const item of [round.findings[0], round.findings[1], ...round.resolutions, ...round.publications])
+      assert.equal(item.id, id);
+    const report = statistics([], [{ round: 2, start: 0, end: 1 }], [], {}, [], { maps: [round] });
+    assert.deepEqual(report.breakdown[2].findings.CORR.required, { count: 2, carried: 1, fresh: 1 });
+  }
+  assert.throws(() => reconcile([{ findings: [{ ...row, id, previousId: 'CORR-0099' }] }]), /Conflicting/);
+  assert.throws(() => reconcile([{ findings: [{ ...row, previousId: 'R1' }] }]), /Legacy/);
+  const [first, next] = reconcile([{ findings: [row] }, { findings: [row] }], { carry: id });
+  assert.equal(first.findings[0].previousId, undefined);
+  assert.equal(next.findings[0].previousId, id);
+});
+
 function workspace(t) {
   const root = mkdtempSync(join(tmpdir(), 'bb-review-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -176,7 +198,7 @@ test('repeat coverage, history fallback and placeholder decisions', () => {
       { open: true, disposition: 'recommended', directions: ['lean'] }] };
   assert.deepEqual(plan(input), ['correctness']);
   assert.deepEqual(plan({ ...input, contract: true, authorization: true, ui: true }),
-    ['correctness', 'spec', 'security', 'ui']);
+    ['security', 'correctness', 'spec', 'ui']);
   assert.deepEqual(plan({ ...input, previous: { ...input.previous, baseChanged: true } }), ['tests']);
   assert.deepEqual(plan({ ...input, previous: { ...input.previous, ancestor: false } }), ['tests']);
   assert.deepEqual(plan({ ...input, previous: { ...input.previous, reliable: false } }), ['tests']);

@@ -1,6 +1,17 @@
+// A freshly reserved ID alone is not evidence that the finding predates this round.
+export function normalizeFinding(row, seen = false) {
+  const id = row.id || row.previousId;
+  if (row.previousId && row.previousId !== id) throw Error('Conflicting ID');
+  if (row.duplicateOf || row.duplicate) return row;
+  if (seen || row.previousId || row.carried || ['carryover', 'unresolved', 'partial-fix'].includes(row.history))
+    return id ? { ...row, id, previousId: id } : { ...row, carried: true };
+  return row;
+}
+
 // Replay every round, including closed findings, after a delayed reservation.
 export function reconcile(rounds, ids = {}) {
   const identities = new Map(Object.entries(ids));
+  rounds = rounds.map(round => ({ ...round, findings: round.findings.map(row => normalizeFinding(row)) }));
   for (const { findings } of rounds) {
     for (const item of findings) {
       if (!item.key || !item.id) continue;
@@ -13,6 +24,7 @@ export function reconcile(rounds, ids = {}) {
     }
   }
   const link = key => identities.get(key) ?? key;
+  const seen = new Set();
   return rounds.map(({ findings, resolutions = [], publications = [], ...metadata }) => {
     const keys = new Map(findings.map(row => [row.key, row]));
     if (keys.size !== findings.length || findings.some(row => !row.key)) throw Error('Unstable key');
@@ -31,7 +43,9 @@ export function reconcile(rounds, ids = {}) {
     const answered = new Set(resolutions.map(row => row.key));
     const missing = findings.filter(row => row.open && row.disposition === 'required' &&
       !row.duplicateOf && !answered.has(row.key)).map(row => row.key);
-    return { ...metadata, findings: findings.map(resolve), resolutions: resolutions.map(resolve),
+    const mapped = findings.map(row => normalizeFinding(resolve(row), seen.has(row.key)));
+    for (const row of findings) if (!row.duplicateOf) seen.add(row.key);
+    return { ...metadata, findings: mapped, resolutions: resolutions.map(resolve),
       publications: publications.map(resolve), missing };
   });
 }

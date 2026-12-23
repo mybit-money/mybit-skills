@@ -13,7 +13,7 @@ Agent skills for mybit projects (Next.js + Mantine + Firebase), packaged as one 
 | Разбор с владельцем | [old-review-fix](skills/mybit-dev/old-review-fix/SKILL.md) | [bb-review-fix](skills/mybit-dev/bb-review-fix/SKILL.md) | Берёт открытые пункты из PR или файла за один проход. Собирает вопросы вместе |
 | Автономный разбор | [old-review-fix-auto](skills/mybit-dev/old-review-fix-auto/SKILL.md) | [bb-review-fix-auto](skills/mybit-dev/bb-review-fix-auto/SKILL.md) | Один проход без вложенного оркестратора. Разрешения на push и публикацию задаются отдельно |
 
-Общие правила для новых скилов — [как искать замечания](skills/mybit-dev/shared/review.md), [как их разбирать](skills/mybit-dev/shared/receiving.md), [обсуждения GitHub](skills/mybit-dev/shared/github.md) и [формат файла](skills/mybit-dev/shared/file.md).
+Общие правила для новых скилов — [как оценивать замечания](skills/mybit-dev/shared/findings.md), [как собирать итог](skills/mybit-dev/shared/review.md), [как их разбирать](skills/mybit-dev/shared/receiving.md), [обсуждения GitHub](skills/mybit-dev/shared/github.md) и [формат файла](skills/mybit-dev/shared/file.md).
 
 ## Параллельное ревью в bb
 
@@ -30,11 +30,13 @@ Agent skills for mybit projects (Next.js + Mantine + Firebase), packaged as one 
 | [`/bb-orchestrate`](skills/bb/bb-orchestrate/SKILL.md) | Одна группа OpenSpec или исправления в существующих PR, включая повторные раунды проверки |
 | [`/bb-review`](skills/bb/bb-review/SKILL.md) | Один параллельный раунд без исправлений. По умолчанию отчёт в чат |
 
-См. [примеры запуска](prompts/bb-openspec.md), [настройки моделей](skills/bb/orchestrator.yaml) и [правила запуска тредов](skills/bb/coordination.md).
+См. [примеры запуска](prompts/bb-openspec.md), [настройки моделей](skills/bb/shared/orchestrator.yaml), [запуск тредов](skills/bb/shared/coordination.md) и [порядок раунда](skills/bb/shared/review.md).
 
 1. Координатор фиксирует версии и [основания решений](skills/mybit-dev/shared/intent.md), выбирает применимые направления и создаёт независимые треды с [единым форматом ответа](skills/mybit-dev/shared/dimension.md).
 2. [bb-review-validate](skills/mybit-dev/bb-review-validate/SKILL.md) сверяет покрытие, объединяет дубли и пытается опровергнуть каждую находку.
 3. Reviewer собирает один отчёт. При `required` координатор возвращает работу Worker в пределах поручения, затем организует перепроверку. `ask` требует решения владельца. `recommended` и `optional` сами по себе не запускают новый раунд.
+
+Диспетчер первым запускает выбранные Security, Correctness и Spec. Ранний разбор Validator и параллельная подготовка Reviewer по умолчанию выключены. [Режимы A–D](skills/bb/shared/comparison.md) можно сравнить на закреплённых версиях. [Локальные артефакты](skills/bb/shared/artifacts.md) и архив включаются отдельно. Для [удалённой регистрации ID](skills/bb/shared/registry.md) требуется согласие на конкретный цикл.
 
 | Направление | Что проверяет |
 | --- | --- |
@@ -67,7 +69,7 @@ bb skill list
 
 ### Настройки проекта
 
-Без `.bb/orchestrator.yaml` действуют [общие настройки](skills/bb/orchestrator.yaml). При запуске скил показывает краткую сводку и один раз за тред подсказывает, как создать файл. Обычный запуск ничего не записывает в конфигурацию.
+Без `.bb/orchestrator.yaml` действуют [общие настройки](skills/bb/shared/orchestrator.yaml). При запуске скил показывает краткую сводку и один раз за тред подсказывает, как создать файл. Обычный запуск ничего не записывает в конфигурацию.
 
 | Команда | Результат |
 | --- | --- |
@@ -87,7 +89,7 @@ max_parallel: 2
 
 По умолчанию координатор собирает время, токены и долю кеша по ходам дочерних агентов, а по направлениям ещё и результаты независимой проверки находок. В чате видны стадии, раунды и отдельные проверки. Расход самого координатора в сумму токенов не входит. Время параллельных проверок учитывается отдельно от суммы длительностей. При неполных данных о расходе выводится `N/A`.
 
-Для [сбора статистики](skills/bb/metrics.md) нужен Node.js 22+ и доступ к локальному журналу bb. История каждого запуска лежит вне git в `~/.bb/thread-storage/<координатор>/review-metrics/<run>.jsonl`. Там сохраняются параметры ролей, идентификаторы, время, счётчики и количество вердиктов. Тексты проверок и команд не сохраняются. По умолчанию метрики остаются локальными.
+Для [сбора статистики](skills/bb/shared/metrics.md) нужен Node.js 22+ и доступ к локальному журналу bb. История каждого запуска лежит вне git в `~/.bb/thread-storage/<координатор>/review-metrics/<run>.jsonl`. Там сохраняются параметры ролей, идентификаторы, время, счётчики и количество вердиктов. Тексты проверок и команд не сохраняются. По умолчанию метрики остаются локальными.
 
 В `.bb/orchestrator.yaml` можно переопределить любой из параметров.
 
@@ -100,7 +102,7 @@ metrics:
   publish_to_pr: false
 ```
 
-Проверка расчётов — `node --test skills/bb/metrics.test.mjs`.
+Проверка расчётов и диспетчера — `node --test skills/bb/shared/*.test.mjs`.
 
 ## Install
 
