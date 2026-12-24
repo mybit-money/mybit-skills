@@ -27,6 +27,7 @@ function usage(rows, estimate) {
     durationMs: rows.length ? timings(rows) : null,
     contextCoverage: measured.length, model_calls: calls,
     context_compactions: sum(rows.map(r => r.context_compactions)),
+    totalTokens: sum(rows.map(r => r.tokens?.totalTokens)),
     average_context: calls ? sum(rows.map(r => r.average_context * r.model_calls)) / calls : null,
     peak_context: calls ? Math.max(...rows.map(r => r.peak_context)) : null,
     uncached_input: sum(rows.map(({ tokens: t }) =>
