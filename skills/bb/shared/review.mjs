@@ -42,9 +42,15 @@ export function statistics(observations, turns, reads = [], rates = {}, changes 
     !row.duplicateOf && !row.duplicate && row.disposition === 'required' && row.verdict === 'confirmed'));
   const overlap = {};
   const contributions = {};
+  // A continuous run can contain first reviews of several independent groups.
+  const initialRounds = new Set([1]);
+  for (const plan of context.plans ?? []) {
+    if (plan.decisions?.some(row => row.selected && row.trigger_reason?.includes('initial')))
+      initialRounds.add(plan.round);
+  }
   for (const group of required) {
     for (const [phase, rows] of Object.entries(Object.groupBy(group, row =>
-      row.round === 1 ? 'initial' : row.round > 1 ? 'repeat' : 'unknown'))) {
+      initialRounds.has(row.round) ? 'initial' : row.round > 1 ? 'repeat' : 'unknown'))) {
       for (const role of new Set(rows.flatMap(row => row.roles))) {
         const key = phase + '/' + role;
         contributions[key] = (contributions[key] ?? 0) + 1;
