@@ -1,7 +1,7 @@
 import { modes } from './schedule.mjs';
-import { mkdirSync, writeFileSync, readFileSync, renameSync, unlinkSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, unlinkSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { permission, projectId, registryScope as scope, replace } from './permissions.mjs';
 import { configSnapshot } from './metrics.mjs';
 
 export function policy({ metrics = {}, artifacts = {}, archive = {} }) {
@@ -50,6 +50,7 @@ export function startRun(root, { config, thread, change, run, overrides, time = 
   const dir = unique(runs, stem, '');
   const manifest = join(dir, prefix + '_manifest.json');
   const state = { version: 2, run: run ?? stem, experiments, thread, change, created: iso, settings, files: [],
+    project: process.env.BB_PROJECT_ID ? projectId() : undefined,
     registryRepo: settings.sync ? root : undefined,
     verdict: 'PENDING', publication: 'PENDING', sync: settings.sync ? 'PENDING' : 'OFF' };
   writeFileSync(manifest, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
@@ -83,7 +84,7 @@ export function record(manifest, input, time = Date.now()) {
   const file = unique(parent, prefix + '_' + slug(kind === 'report' ? role : kind), extension, content);
   const path = relative(dir, file).split(sep).join('/');
   state.files.push({ path, created: iso, kind, thread, model, role, pr, base, head, status });
-  if (settings.sync) state.sync = 'PENDING';
+  if (settings.sync && !state.localIds) state.sync = 'PENDING';
   try {
     replace(manifest, state);
   } catch (error) {
@@ -93,10 +94,11 @@ export function record(manifest, input, time = Date.now()) {
   return path;
 }
 
-function replace(manifest, state) {
-  const temp = manifest + '.' + randomUUID();
-  writeFileSync(temp, JSON.stringify(state, null, 2), { flag: 'wx', mode: 0o600 });
-  renameSync(temp, manifest);
+export function readRun(manifest, run) {
+  const state = JSON.parse(readFileSync(manifest, 'utf8'));
+  if (!run || state.run !== run || (state.project && state.project !== projectId()))
+    throw Error('Wrong run or project');
+  return state;
 }
 
 export function checkpoint(manifest, input, synchronize) {
@@ -107,9 +109,9 @@ export function checkpoint(manifest, input, synchronize) {
     replace(manifest, state);
     return { sync: state.sync, commit: state.commit };
   }
-  state.sync = state.settings.sync ? 'PENDING' : 'OFF';
+  state.sync = state.settings.sync && !state.localIds ? 'PENDING' : 'OFF';
   replace(manifest, state);
-  if (!state.settings.sync) return { sync: 'OFF' };
+  if (!state.settings.sync || state.localIds) return { sync: 'OFF' };
   const result = synchronize(state.settings);
   state.sync = result.sync;
   state.ids = { ...state.ids, ...result.ids };
@@ -118,20 +120,42 @@ export function checkpoint(manifest, input, synchronize) {
   return result;
 }
 
-const scope = 'mybit-money/mybit-review:data:registry-v1';
-
 export function consent({ manifest, run, decision, reference, repo }) {
-  const state = JSON.parse(readFileSync(manifest, 'utf8'));
-  if (!state.settings.sync || !run || state.run !== run || (repo && repo !== state.registryRepo))
+  const state = readRun(manifest, run);
+  if (!state.settings.sync || (repo && repo !== state.registryRepo))
     throw Error('Wrong registry scope');
   if (decision) {
-    if (!['granted', 'denied', 'revoked', 'closed', 'blocked'].includes(decision) ||
-        state.registry?.decision === 'closed' ||
-        typeof reference !== 'string' || !reference.trim()) throw Error('Invalid registry decision');
-    state.registry = { run, scope, decision, reference, at: new Date().toISOString() };
+    const prior = state.registry;
+    if (prior?.decision === 'closed' || (state.localIds && decision !== 'closed' && decision !== 'local'))
+      throw Error('Registry decision locked');
+    const at = new Date().toISOString();
+    if (decision === 'project') {
+      if (prior || !state.project || Object.keys(state.ids ?? {}).length) throw Error('Cannot inherit permission');
+      const grant = permission({});
+      if (!grant.allowed) throw Error('No project permission');
+      state.registry = { run, scope, decision: 'granted', reference: grant.record.reference, at,
+        issuance: grant.record.issuance };
+    } else {
+      if (!['granted', 'denied', 'revoked', 'closed', 'blocked', 'local'].includes(decision) ||
+          typeof reference !== 'string' || !reference.trim()) throw Error('Invalid registry decision');
+      if (decision === 'local') {
+        if (state.localIds) return consent({ manifest, run, repo });
+        if (prior || Object.keys(state.ids ?? {}).length) throw Error('Cannot switch ID scope');
+        state.localIds = true;
+        state.sync = 'OFF';
+      }
+      state.registry = { run, scope, decision, reference, at };
+    }
+    if (prior) (state.registryHistory ??= []).push(prior);
     replace(manifest, state);
   }
   const record = state.registry;
-  const allowed = record?.decision === 'granted' && record.run === run && record.scope === scope;
-  return { allowed, record, scope };
+  const matches = record?.run === run && record.scope === scope;
+  let allowed = matches && record.decision === 'granted' && !state.localIds;
+  if (allowed && record.issuance !== undefined) {
+    const grant = permission({});
+    allowed = grant.allowed && grant.project === state.project && record.issuance === grant.record.issuance;
+  }
+  const local = matches && record.decision === 'local' && state.localIds === true;
+  return { allowed, local, record, scope };
 }

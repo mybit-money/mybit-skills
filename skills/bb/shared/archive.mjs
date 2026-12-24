@@ -2,13 +2,14 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
+import { dataDir } from './permissions.mjs';
 import { reconcile } from './findings.mjs';
 
 const order = 'SPEC CORR SEC TEST PERF STD LEAN UIX VAL REV WRK OWN'.split(' ');
 const hash = data => createHash('sha256').update(data).digest('hex');
 
-export function reserve(repo, settings, round, localRegistry = join(homedir(), '.bb', 'review-ids.git')) {
+export function reserve(repo, settings, round, localRegistry = join(dataDir, 'review-ids.git')) {
   const candidates = round.findings.filter(row => row.verdict === 'confirmed' && !row.duplicateOf &&
     !row.id && !row.previousId).map(({ key, primary }) => ({ key, sources: [primary] }));
   const { run, stage, round: number } = round;

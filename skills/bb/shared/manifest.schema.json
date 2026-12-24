@@ -5,6 +5,9 @@
   "properties": {
     "version": { "const": 2 },
     "run": { "type": ["integer", "string"] },
+    "project": { "type": "string", "pattern": "^proj_[a-zA-Z0-9_-]+$" },
+    "localIds": { "type": "boolean" },
+    "registryHistory": { "type": "array", "items": { "$ref": "#/properties/registry" } },
     "experiments": {
       "type": "object",
       "required": ["parallel_reviewer", "early_validator"],
@@ -18,7 +21,8 @@
       "type": "object",
       "required": ["run", "scope", "decision", "reference", "at"],
       "properties": {
-        "decision": { "enum": ["granted", "denied", "blocked", "revoked", "closed"] },
+        "decision": { "enum": ["granted", "local", "denied", "blocked", "revoked", "closed"] },
+        "issuance": { "type": "string", "format": "uuid" },
         "reference": { "type": "string", "minLength": 1 },
         "at": { "type": "string", "format": "date-time" }
       }

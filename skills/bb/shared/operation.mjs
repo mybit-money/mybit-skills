@@ -1,7 +1,9 @@
 import { groupDecision, nextGroup, saveDebt } from './group.mjs';
 import { modes, advance, selection } from './schedule.mjs';
 import { readFileSync } from 'node:fs';
-import { startRun, record, policy, checkpoint, consent } from './runs.mjs';
+import { startRun, record, policy, checkpoint, consent, readRun } from './runs.mjs';
+import { permission, replace } from './permissions.mjs';
+import { publication, progress, resume } from './recovery.mjs';
 import { reserve, syncLocal } from './archive.mjs';
 import { plan, statistics, experiment, notice, logSummary } from './review.mjs';
 import { reconcile, publicationGate } from './findings.mjs';
@@ -13,6 +15,10 @@ const commands = {
   next: () => nextGroup(input),
   check: () => ({ ...policy(input.config), experiments: modes(input.config, input.overrides) }),
   consent: () => consent(input),
+  permission: () => permission(input),
+  publication: () => publication(input),
+  progress: () => progress(input),
+  resume: () => resume(input),
   schedule: () => {
     const saved = input.manifest && JSON.parse(readFileSync(input.manifest, 'utf8'));
     return advance({ ...input, limit: input.config?.max_parallel ?? input.limit,
@@ -24,15 +30,22 @@ const commands = {
     if (input.round?.partial || input.phase === 'prevalidate' || input.comparison)
       throw Error('A complete working review is required');
     const settings = policy(input.config);
-    const run = () => reserve(input.config.archive?.repo ?? input.repo, settings, input.round);
-    if (!settings.sync) return run();
-    if (!input.manifest || !input.config.archive.repo || !consent({ manifest: input.manifest,
-      run: input.round.run, repo: input.config.archive.repo }).allowed)
+    const { manifest, round } = input;
+    const state = manifest && readRun(manifest, round.run);
+    if (state && state.settings.sync !== settings.sync) throw Error('Archive setting changed');
+    const repo = input.config.archive?.repo;
+    const access = settings.sync && state && repo && consent({ manifest, run: round.run, repo });
+    if (!settings.sync || access?.local) {
+      const result = reserve(null, { ...settings, sync: false }, round);
+      if (state && result.sync === 'SYNCED') {
+        state.ids = { ...state.ids, ...result.ids };
+        replace(manifest, state);
+      }
+      return result;
+    }
+    if (!access?.allowed)
       return { sync: 'PENDING', publication: 'PENDING', reason: 'REGISTRY_CONSENT_REQUIRED' };
-    return checkpoint(input.manifest, {}, stored => {
-      if (!stored.sync) throw Error('Archive setting changed');
-      return run();
-    });
+    return checkpoint(manifest, {}, stored => reserve(repo, stored, round));
   },
   sync: () => {
     if (input.request) throw Error('Use reserve for registry writes');
