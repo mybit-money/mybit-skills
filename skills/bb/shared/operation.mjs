@@ -3,7 +3,7 @@ import { modes, advance, selection } from './schedule.mjs';
 import { readFileSync } from 'node:fs';
 import { startRun, record, policy, checkpoint, consent, readRun } from './runs.mjs';
 import { permission, replace } from './permissions.mjs';
-import { publication, progress, resume } from './recovery.mjs';
+import { publication, progress, resume, thread } from './recovery.mjs';
 import { reserve, syncLocal } from './archive.mjs';
 import { plan, statistics, experiment, notice, logSummary } from './review.mjs';
 import { reconcile, publicationGate } from './findings.mjs';
@@ -18,6 +18,7 @@ const commands = {
   permission: () => permission(input),
   publication: () => publication(input),
   progress: () => progress(input),
+  thread: () => thread(input),
   resume: () => resume(input),
   schedule: () => {
     const saved = input.manifest && JSON.parse(readFileSync(input.manifest, 'utf8'));

@@ -36,6 +36,8 @@ Agent skills for mybit projects (Next.js + Mantine + Firebase), packaged as one 
 
 См. [примеры запуска](prompts/bb-openspec.md), [настройки моделей](skills/bb/shared/orchestrator.yaml), [запуск тредов](skills/bb/shared/coordination.md) и [порядок раунда](skills/bb/shared/review.md).
 
+Один запуск сохраняет тред координатора, манифест при включённых артефактах, сквозные номера раундов и реестр замечаний. У каждой группы связанных PR свои Worker и Reviewer. Они продолжают работу в своих тредах между раундами этой группы. Validator и направления начинают с чистого контекста в каждом новом раунде или плане. Отдельный `/bb-review` работает без Worker.
+
 1. Координатор фиксирует версии и [основания решений](skills/mybit-dev/shared/intent.md), выбирает применимые направления и создаёт независимые треды с [единым форматом ответа](skills/mybit-dev/shared/dimension.md).
 2. [bb-review-validate](skills/mybit-dev/bb-review-validate/SKILL.md) сверяет покрытие, объединяет дубли и пытается опровергнуть каждую находку.
 3. Reviewer собирает один отчёт. При `required` координатор возвращает работу Worker в пределах поручения, затем организует перепроверку. В реализации OpenSpec допустимые к переносу P2 можно сохранить с исходным ID без исправления. `ask` требует решения владельца. `recommended` и `optional` сами по себе не запускают новый раунд.

@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { startRun } from './runs.mjs';
-import { progress, publication, resume } from './recovery.mjs';
+import { progress, publication, resume, thread } from './recovery.mjs';
 import { nextGroup } from './group.mjs';
+import { selection } from './schedule.mjs';
 
 const cli = input => JSON.parse(execFileSync(process.execPath, [join(import.meta.dirname, 'operation.mjs')],
   { input: JSON.stringify(input) }));
@@ -99,4 +100,127 @@ test('a confirmed partial merge is preserved but cannot advance to new tasks', t
   assert.equal(nextGroup({ ...input, merged: all.merged }), 'NEXT');
   assert.throws(() => progress({ run, revision: 0, point: { ...stage, mode: 'before-merge' } }), /outside/);
   assert.equal(resume({ run, point: { ...stage, stage: 'done' }, revision: 2 }).status, 'DONE');
+});
+
+const config = { provider: 'codex', model: 'test-model', reasoning: 'high' };
+const initial = { ...point, group: 1, stage: 'implementation', round: 0, fixRounds: 0, prs: [] };
+function input({ run, revision, point }, role, patch = {}) {
+  const { group, round, planVersion } = point;
+  return { run, revision, point, group, round, planVersion, role, op: 'route', ...config, ...patch };
+}
+
+test('one run, two linked PRs, three reviews, NEXT and a fourth full review with fresh threads', t => {
+  const ctx = fixture(t);
+  let state = progress({ ...ctx, point: initial, revision: 0 });
+  const step = patch => {
+    state = progress({ ...ctx, revision: state.revision, point: { ...state.point, ...patch } });
+  };
+  const assign = (role, patch = {}) => {
+    const request = { ...input(state, role, patch), ...ctx };
+    const result = thread(request);
+    state = resume(ctx);
+    assert.equal(state.revision, result.revision);
+    return result;
+  };
+  const spawn = (role, id) => {
+    assert.equal(assign(role).status, 'SPAWN');
+    assert.equal(assign(role, { op: 'bind', thread: id }).status, 'BOUND');
+  };
+  spawn('worker', 'thr_w1');
+  const linked = [target, { ...target, pr: 'example/home#9' }];
+  for (const round of [1, 2, 3]) {
+    step({ stage: 'review', round, prs: linked });
+    if (round === 1) spawn('reviewer', 'thr_r1');
+    assert.equal(assign('reviewer').thread, 'thr_r1');
+    spawn('validator', 'thr_check' + round);
+    assert.equal(assign('validator').status, 'TELL');
+    if (round < 3) {
+      step({ stage: 'fix', fixRounds: round });
+      assert.equal(assign('worker').thread, 'thr_w1');
+    }
+  }
+  const prs = linked.map(row => ({ ...row, mergeCommit: 'f'.repeat(40) }));
+  step({ stage: 'next', prs });
+  const current = prs.map(row => ({ ...live, ...row, state: 'MERGED', onMain: true }));
+  const all = resume({ ...ctx, revision: state.revision, current });
+  assert.equal(nextGroup({ ...all.point, prs: linked.map(row => row.pr), merged: all.merged,
+    tasks: [{ id: '3.1', done: true }, { id: '3.2', done: false }] }), 'NEXT');
+  assert.throws(() => assign('worker'), /scope/);
+  step({ stage: 'implementation', group: 2, selected: ['3.2'], prs: [], fixRounds: 0 });
+  assert.deepEqual(resume(ctx).point.threads.active, {});
+  assert.equal(assign('worker').status, 'SPAWN');
+  assert.throws(() => assign('worker', { op: 'bind', thread: 'thr_w1' }), /spawn id/);
+  assign('worker', { op: 'bind', thread: 'thr_w2' });
+  step({ stage: 'review', round: 4, prs: [{ ...target, pr: 'example/app#44' }] });
+  const plan = selection({ round: state.point.round, object: 'app/44', applicable: ['tests', 'spec'] });
+  assert.deepEqual(plan.queue, ['spec', 'tests']);
+  spawn('reviewer', 'thr_r2');
+  assert.equal(assign('reviewer').thread, 'thr_r2');
+  assert.throws(() => assign('reviewer', { op: 'verify', thread: 'thr_r1' }), /result thread/);
+  assert.throws(() => assign('reviewer', { group: 1 }), /scope/);
+  assert.throws(() => step({ group: 1 }), /Stale/);
+  assert.equal(assign('reviewer', { op: 'verify', thread: 'thr_r2' }).status, 'MATCH');
+});
+
+test('without artifacts the coordinator carries history through publication, pause and group handoff', () => {
+  const start = { ...initial, mode: 'pause', stage: 'review', round: 1, prs: [target] };
+  let saved = progress({ run, point: start, revision: 0 });
+  saved = thread(input(saved, 'reviewer'));
+  saved = thread(input(saved, 'reviewer', { op: 'bind', thread: 'thr_old' }));
+  const write = publication({ run, ...start, ...target, author, key: 'summary', body: 'OK' });
+  saved = progress({ ...saved, point: { ...saved.point, stage: 'publication',
+    prs: [{ ...target, publications: [write] }] } });
+  assert.equal(thread(input(saved, 'reviewer')).thread, 'thr_old');
+  const next = { ...initial, group: 2, mode: 'pause', round: 1, selected: ['3.2'] };
+  assert.throws(() => progress({ ...saved, point: { ...next, threads: saved.point.threads } }), /transition/);
+  const mergeCommit = 'd'.repeat(40);
+  saved = progress({ ...saved, point: { ...saved.point, stage: 'next', prs: [{ ...target, mergeCommit }] } });
+  const current = [{ ...live, state: 'MERGED', onMain: true, mergeCommit }];
+  const paused = resume({ ...saved, current });
+  saved = progress({ ...paused, point: { ...next, threads: paused.point.threads } });
+  const restored = resume({ ...saved, current: [] });
+  assert.equal(restored.point.group, 2);
+  assert.deepEqual(restored.point.threads.retired, ['thr_old']);
+  const fresh = thread(input(restored, 'worker'));
+  assert.equal(fresh.status, 'SPAWN');
+  assert.throws(() => thread(input(fresh, 'worker', { op: 'bind', thread: 'thr_old' })), /spawn id/);
+});
+
+test('unconfirmed spawn survives CLI recovery, stale revisions and duplicate role ids cannot bind', t => {
+  const ctx = fixture(t);
+  const first = progress({ ...ctx, point: { ...initial, stage: 'review', round: 1 }, revision: 0 });
+  const route = { ...ctx, ...input(first, 'spec'), action: 'thread' };
+  const reserved = cli(route);
+  assert.equal(reserved.status, 'SPAWN');
+  assert.throws(() => thread(route), /revision/);
+  const again = { ...route, revision: reserved.revision };
+  assert.equal(cli(again).status, 'VERIFY');
+  assert.throws(() => progress({ ...again, point: { ...first.point, round: 2 } }), /Unconfirmed/);
+  const bound = cli({ ...again, op: 'bind', thread: 'thr_spec' });
+  const restored = cli({ ...again, revision: bound.revision });
+  assert.equal(restored.status, 'TELL');
+  assert.equal(restored.thread, 'thr_spec');
+  const other = { ...again, revision: bound.revision, role: 'tests' };
+  const pending = thread(other);
+  assert.throws(() => thread({ ...other, revision: pending.revision, op: 'bind', thread: 'thr_spec' }), /spawn id/);
+});
+
+test('standalone review without artifacts keeps Reviewer through REPLAN, rotates directions and Validator', () => {
+  const point = { ...initial, stage: 'review', mode: 'review', selected: [], round: 1 };
+  let saved = progress({ run, point, revision: 0 });
+  for (const role of ['reviewer', 'validator', 'tests']) {
+    saved = thread(input(saved, role));
+    saved = thread(input(saved, role, { op: 'bind', thread: 'thr_' + role }));
+  }
+  assert.throws(() => thread(input(saved, 'worker')), /scope/);
+  saved = progress({ ...saved, point: { ...saved.point, planVersion: 1 } });
+  saved = resume({ ...saved, current: [] });
+  assert.equal(thread(input(saved, 'reviewer')).thread, 'thr_reviewer');
+  assert.throws(() => thread(input(saved, 'reviewer', { op: 'verify', planVersion: 0, thread: 'thr_reviewer' })), /scope/);
+  for (const role of ['validator', 'tests']) assert.equal(thread(input(saved, role)).status, 'SPAWN');
+  const replacement = thread(input(saved, 'reviewer', { reasoning: 'medium' }));
+  assert.equal(replacement.status, 'SPAWN');
+  assert.throws(() => thread(input(replacement, 'reviewer', { op: 'bind', thread: 'thr_reviewer' })), /spawn id/);
+  assert.throws(() => progress({ run, revision: saved.revision, point }), /history/);
+  assert.throws(() => thread(input(saved, 'reviewer', { run: run + 1 })), /scope/);
 });

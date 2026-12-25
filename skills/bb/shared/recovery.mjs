@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readRun, record } from './runs.mjs';
+import { advanceThreads, checkThreads, route } from './threads.mjs';
 
 const digest = text => createHash('sha256').update(text).digest('hex');
 const normalize = text => text.replaceAll('\r\n', '\n').trimEnd();
@@ -33,6 +34,7 @@ function check(run, point) {
       !Array.isArray(point.refs) || !point.refs.every(name) || !Array.isArray(point.prs) ||
       new Set(point.prs.map(row => row.pr)).size !== point.prs.length)
     throw Error('Incomplete recovery point');
+  checkThreads(run, point);
   if (['merge', 'next'].includes(point.stage) && (!point.prs.length || ['review', 'before-merge'].includes(point.mode)))
     throw Error('Merge outside selected mode');
   if (point.stage === 'publication' && !point.prs.some(row => row.publications?.length))
@@ -59,14 +61,41 @@ function latest(manifest, run) {
   return saved;
 }
 
-// As with other artifacts only one coordinator writes. The revision rejects delayed results.
-export function progress({ manifest, run, point, revision }) {
+function save(manifest, run, revision, point) {
   check(run, point);
-  if (!number(revision) || (manifest && latest(manifest, run).revision !== revision))
-    throw Error('Refresh recovery revision');
   const saved = { run, revision: revision + 1, point };
   if (manifest) record(manifest, { kind: 'state', status: 'recovery', content: saved });
   return saved;
+}
+
+// As with other artifacts only one coordinator writes. The revision rejects delayed results.
+export function progress({ manifest, run, point, revision }) {
+  const prior = manifest && latest(manifest, run);
+  if (!number(revision) || (manifest && prior.revision !== revision))
+    throw Error('Refresh recovery revision');
+  if (prior?.point) check(run, prior.point);
+  if (!manifest && revision && !point?.threads) {
+    check(run, point);
+    throw Error('Missing thread history');
+  }
+  const previous = manifest ? prior.point?.threads : revision ? point.threads : undefined;
+  const threads = advanceThreads(run, previous, point);
+  return save(manifest, run, revision, { ...point, threads });
+}
+
+export function thread(input) {
+  const { manifest, run, revision } = input;
+  const saved = manifest ? latest(manifest, run) : input;
+  if (!number(revision) || revision !== saved.revision || !saved.point?.threads)
+    throw Error('Refresh recovery revision and assignments');
+  const point = structuredClone(saved.point);
+  check(run, point);
+  const status = route(point, input);
+  const result = ['SPAWN', 'BOUND'].includes(status)
+    ? save(manifest, run, revision, point) : { run, revision, point };
+  // With artifacts the complete roster stays in the checkpoint, not in every tool response.
+  return { status, thread: point.threads.active[input.role].thread,
+    ...(manifest ? { revision: result.revision } : result) };
 }
 
 function reconcilePublications(row, live, missing) {
