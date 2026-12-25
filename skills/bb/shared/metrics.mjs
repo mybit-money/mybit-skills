@@ -317,12 +317,29 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) || !integer(planVersion) ||
         !['implementation', 'review', 'fix'].includes(stage) ||
         !roles.includes(role)) throw Error('Invalid task');
+    const phase = task.phase ?? (dimensions.includes(role) ? 'check' : stage === 'review' ? role : stage);
+    // Reserve a position on first sight, even when BB has not delivered the completion yet.
+    const attempts = new Map(), lastTurn = new Map();
+    const reserve = (owner, id) => {
+      const key = owner + '/' + id;
+      if (!attempts.has(key)) {
+        attempts.set(key, { attempt: attempts.size + 1, prior: lastTurn.get(owner) });
+        lastTurn.set(owner, id);
+      }
+      return attempts.get(key);
+    };
+    for (const row of records) {
+      if (row.role !== role || row.stage !== stage || row.phase !== phase || planKey(row) !== planKey(task)) continue;
+      const id = row.turn ?? row.expectedTurn;
+      if (id) reserve(row.thread, id);
+    }
     const missing = (reason, expectedTurn) => {
       unavailable.push({ thread, role, reason });
       const latest = records.findLast(r => r.thread === thread && r.role === role &&
         r.round === round && r.stage === stage && r.planVersion === planVersion &&
         (expectedTurn ? r.expectedTurn === expectedTurn : !r.expectedTurn));
-      if (latest?.type !== 'missing') append({ type: 'missing', thread, role, stage, round, planVersion, expectedTurn });
+      if (latest?.type !== 'missing') append({ type: 'missing', thread, role, stage, round, planVersion,
+        expectedTurn, phase: label(phase), attempt: expectedTurn ? reserve(thread, expectedTurn).attempt : undefined });
     };
     let pending;
     try {
@@ -342,16 +359,19 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
         }
         if (sample.end < run) continue;
         seen.add(sample.turn);
-        const phase = task.phase ?? (dimensions.includes(role) ? 'check' : stage === 'review' ? role : stage);
         const ready = !sample.retry && integer(task.ready) && task.ready <= sample.start ? task.ready : null;
-        const attempt = records.filter(r => r.type === 'turn' && planKey(r) === planKey(task) &&
-          r.role === role && r.phase === phase).length + 1;
+        const { attempt, prior } = reserve(thread, sample.turn);
+        let dependencies = Array.isArray(task.dependencies) ? task.dependencies.map(label) : null;
+        if (sample.retry && dependencies) {
+          if (!prior) dependencies = null;
+          else if (!dependencies.includes(prior)) dependencies.push(prior);
+        }
         const lines = task.provider === 'codex' ? read(sample.session) : [];
         sample.model = label(sample.model ?? task.model);
         append({ type: 'turn', experiments: saved, planVersion, phase: label(phase), attempt,
           ...taskScope(task), ready, queue_wait_ms: ready === null ? null : sample.start - ready,
           wait_reason: task.wait_reason ? label(task.wait_reason) : null,
-          dependencies: Array.isArray(task.dependencies) ? task.dependencies.map(label) : null,
+          dependencies,
           stage, round, role, thread, ...enrich(sample, lines, events), provider: label(task.provider),
           reasoning: label(sample.reasoning ?? task.reasoning) });
       }

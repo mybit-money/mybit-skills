@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { collect, readEvents } from './metrics.mjs';
 import { autonomy } from './interruptions.mjs';
+import { criticalPath } from './breakdown.mjs';
 import { record, startRun } from './runs.mjs';
 
 const env = { BB_THREAD_ID: 'thr_parent', BB_PROJECT_ID: 'proj_test' };
@@ -136,12 +137,45 @@ test('a child can be resumed by its owner or by an unidentified caller', () => {
 test('a retry already completed at collection retains the failed attempt exactly once', () => {
   const parent = log([...turn('a', 1, 200), ...turn('b', 120000, 121000)]);
   const child = log([...turn('d', 150, 100000, { policy: true }), ...turn('e', 101000, 119000, { retry: true })]);
-  const data = collect({ run, tasks: [task, task], report: true, finished: true },
+  const measured = { ...task, dependencies: [] };
+  const data = collect({ run, tasks: [measured, measured], report: true, finished: true },
     { env, load: id => id === task.thread ? child(id) : parent(id) });
   assert.equal(data.interruptions.idleMs, 0);
   assert.deepEqual(data.failures.map(f => f.reason), ['provider_policy']);
   assert.equal(data.interruptions.retries, 1);
-  assert.deepEqual(data.added.filter(r => r.type === 'turn').map(r => r.attempt), [1, 2]);
+  const rows = data.added.filter(r => r.type === 'turn');
+  assert.deepEqual(rows.map(r => r.attempt), [1, 2]);
+  assert.equal(criticalPath(rows).ms, 117850);
+  assert.deepEqual(measured.dependencies, []);
+});
+
+test('a late completion fills its reserved attempt and restores the retry path', () => {
+  const tasks = [{ ...task, dependencies: ['before'] }];
+  const first = turn('d', 150, 100000, { policy: true });
+  const retry = turn('e', 101000, 119000, { retry: true });
+  const read = (events, records = []) => collect({ run, tasks, records }, { env, load: log(events) }).added;
+  const pending = read([...first.slice(0, -1), ...retry]);
+  const second = pending.find(r => r.turn === 'e');
+  assert.equal(second.attempt, 2);
+  assert.deepEqual(second.dependencies, ['before', 'd']);
+  const recovered = read([...first, ...retry], pending);
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].attempt, 1);
+  assert.deepEqual(recovered[0].dependencies, ['before']);
+  const before = { turn: 'before', start: 100, end: 150, dependencies: [] };
+  assert.equal(criticalPath([before, second, ...recovered]).ms, 117900);
+  assert.deepEqual(read([...first, ...retry], [...pending, ...recovered]), []);
+});
+
+test('a retry in a later read reuses the known predecessor only in the same plan', () => {
+  const measured = { ...task, dependencies: [] };
+  const { added } = collect({ run, tasks: [measured] },
+    { env, load: log(turn('d', 150, 100000, { policy: true })) });
+  const retry = log(turn('e', 101000, 119000, { retry: true }));
+  const read = planVersion => collect({ run, records: added, tasks: [{ ...measured, planVersion }] },
+    { env, load: retry }).added[0];
+  assert.deepEqual(read(0).dependencies, ['d']);
+  assert.equal(read(1).dependencies, null);
 });
 
 test('another turn cannot fill a known missing completion', () => {
