@@ -1,7 +1,8 @@
-import { telemetry } from './context.mjs';
+import { contextUsage, rollout } from './context.mjs';
+import { snapshots as weeklySnapshots, weeklyReport } from './weekly.mjs';
 import { normalizeFinding } from './findings.mjs';
 import { breakdown } from './breakdown.mjs';
-import { estimate } from './review.mjs';
+import { compactionReport, estimate } from './review.mjs';
 import { modes } from './schedule.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -28,14 +29,17 @@ function snapshot(usage) {
 }
 
 const pageSize = 200;
-function readPage(thread, after) {
-  const args = ['thread', 'log', thread, '--json', '--limit', String(pageSize), '--after-seq', String(after)];
+function bb(args) {
   // On Windows bb.cmd forwards to the Node entry point. Avoid shell argument expansion.
   const windows = process.platform === 'win32';
   return JSON.parse(execFileSync(windows ? process.execPath : 'bb',
     windows ? [process.env.BB_CLI, ...args] : args,
     { encoding: 'utf8', windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: 30000,
       stdio: ['ignore', 'pipe', 'ignore'] }));
+}
+
+function readPage(thread, after) {
+  return bb(['thread', 'log', thread, '--json', '--limit', String(pageSize), '--after-seq', String(after)]);
 }
 
 // Keep only lifecycle markers, counters and execution settings. Never persist raw logs.
@@ -49,6 +53,10 @@ export function readEvents(thread, pageFor = readPage) {
       let row;
       if (event.threadId !== thread || event.seq <= after) throw Error('Invalid bb log sequence');
       after = event.seq;
+      if (['item/started', 'item/completed'].includes(event.type) &&
+          event.data?.item?.type === 'contextCompaction' && event.data.item.id) {
+        events.push({ type: event.type, turn: event.scope?.turnId, at: event.createdAt, item: event.data.item.id });
+      }
       if (['client/turn/requested', 'turn/started', 'turn/completed', 'thread/tokenUsage/updated'].includes(event.type)) {
         const { providerThreadId, status, execution, tokenUsage } = event.data ?? {};
         row = { type: event.type, turn: event.scope?.turnId, at: event.createdAt,
@@ -60,6 +68,25 @@ export function readEvents(thread, pageFor = readPage) {
     }
     if (page.length < pageSize) return events;
   }
+}
+
+function spans(events, turn) {
+  const starts = new Map(), completed = new Map();
+  for (const e of events) {
+    if (e.turn !== turn || !e.item || !integer(e.at)) continue;
+    if (e.type === 'item/started' && !starts.has(e.item)) starts.set(e.item, e.at);
+    const start = starts.get(e.item);
+    if (e.type === 'item/completed' && start <= e.at && !completed.has(e.item))
+      completed.set(e.item, { start, end: e.at });
+  }
+  return [...completed.values()];
+}
+
+function enrich(sample, lines, events) {
+  const context = contextUsage(sample, lines, spans(events, sample.turn));
+  const { inputTokens: count, cachedInputTokens: cache } = context.tokens ?? sample.tokens;
+  return { ...sample, ...context,
+    uncached_input: integer(count) && integer(cache) && count >= cache ? count - cache : null };
 }
 
 // "last" is a single model call. Subtract the previous turn's final cumulative snapshot.
@@ -95,7 +122,10 @@ function stats(rows) {
   const agentMs = rows.reduce((acc, r) => acc + r.end - r.start, 0);
   const cacheHitPct = tokens.inputTokens && tokens.cachedInputTokens !== null
     ? Math.round(1000 * tokens.cachedInputTokens / tokens.inputTokens) / 10 : null;
-  return { wallMs, agentMs, ...tokens, cacheHitPct, missingUsage: rows.filter(r => r.tokens.totalTokens === null).length };
+  const count = key => rows.every(r => integer(r[key])) ? rows.reduce((n, r) => n + r[key], 0) : null;
+  return { wallMs, agentMs, ...tokens, cacheHitPct, model_calls: count('model_calls'),
+    unverifiedCompactionTurns: rows.filter(r => r.compactions?.length && !r.model_calls).length,
+    context_compactions: count('context_compactions'), missingUsage: rows.filter(r => r.tokens.totalTokens === null).length };
 }
 
 export function summarize(records) {
@@ -203,9 +233,47 @@ function evidence(input) {
   return { plans, maps };
 }
 
-export function collect(input, { load = readEvents, home = homedir(), env = process.env } = {}) {
-  if (input.enabled === false) return { disabled: true };
-  const { run, tasks = [], findings, round, save_history = false } = input;
+// Read each local session once per report. Replay replaces only in-memory rows.
+function localReport(input, records, { env, read, load, current }) {
+  const { run, replay } = input;
+  const turns = [...new Map(records.filter(r => !r.type || r.type === 'turn')
+    .map(r => [r.thread + '/' + r.turn, r])).values()];
+  const latest = Math.max(run, ...turns.map(r => r.end));
+  const historical = replay || input.end !== undefined;
+  const end = input.end ?? (replay ? latest : Date.now());
+  if (!integer(end) || end < latest) throw Error('Invalid report end');
+  if (!replay && input.show_summary === false) return { turns };
+
+  const points = [];
+  const sessions = Object.groupBy([...turns.keys()].filter(i => turns[i].provider === 'codex' && turns[i].session),
+    i => turns[i].session);
+  const coordinator = input.coordinatorSession ?? (historical ? null : env.CODEX_THREAD_ID);
+  if (coordinator && input.show_summary !== false) sessions[coordinator] ??= [];
+  for (const [session, indices] of Object.entries(sessions)) {
+    const lines = read(session);
+    if (input.show_summary !== false) points.push(...weeklySnapshots(lines, run, end));
+    if (!replay) continue;
+    for (const index of indices) {
+      const row = turns[index];
+      if (row.compactions?.length && row.model_calls) continue;
+      let updated = enrich(row, lines, []);
+      if (updated.compactions?.length && /^thr_[a-zA-Z0-9_-]+$/.test(row.thread)) {
+        try { updated = enrich(row, lines, load(row.thread)); } catch { /* BB history is optional. */ }
+      }
+      if (updated.model_calls !== null) turns[index] = updated;
+    }
+  }
+  const fallback = !historical && input.liveUsage === true ? current : null;
+  return { turns, end, weekly: input.show_summary === false ? null : weeklyReport(points, turns, run, end, fallback) };
+}
+
+export function collect(input, { load = readEvents, home = homedir(), env = process.env,
+  read = rollout, current = () => bb(['settings', 'usage', '--json']) } = {}) {
+  if (input.enabled === false || input.effectiveConfig?.metrics?.enabled === false) return { disabled: true };
+  const { run, tasks = [], findings, round } = input;
+  const save_history = input.effectiveConfig?.metrics?.save_history === false ? false : input.save_history ?? false;
+  if (input.replay && (save_history || tasks.length || input.start || findings || input.plans || input.maps))
+    throw Error('Replay requires read-only records');
   const parent = env.BB_THREAD_ID;
   const settings = input.effectiveConfig?.metrics;
   if (settings?.enabled === false) return { disabled: true };
@@ -250,21 +318,22 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     const misses = unavailable.length;
     try {
       const previous = records.filter(r => r.thread === thread);
-      const sample = measure(load(thread), previous);
+      const events = load(thread);
+      const sample = measure(events, previous);
       if (!sample) { unavailable.push({ thread, role, reason: 'no completed turn' }); continue; }
       if (previous.some(r => r.turn === sample.turn)) continue;
       const phase = task.phase ?? (dimensions.includes(role) ? 'check' : stage === 'review' ? role : stage);
       const ready = integer(task.ready) && task.ready <= sample.start ? task.ready : null;
       const attempt = records.filter(r => r.type === 'turn' && planKey(r) === planKey(task) &&
         r.role === role && r.phase === phase).length + 1;
-      const { inputTokens: count, cachedInputTokens: cache } = sample.tokens;
+      const lines = task.provider === 'codex' ? read(sample.session) : [];
+      sample.model = label(sample.model ?? task.model);
       append({ type: 'turn', experiments: saved, planVersion, phase: label(phase), attempt,
         ...taskScope(task), ready, queue_wait_ms: ready === null ? null : sample.start - ready,
         wait_reason: task.wait_reason ? label(task.wait_reason) : null,
         dependencies: Array.isArray(task.dependencies) ? task.dependencies.map(label) : null,
-        uncached_input: integer(count) && integer(cache) && count >= cache ? count - cache : null,
-        ...telemetry(sample), stage, round, role, thread, ...sample, provider: label(task.provider),
-        model: label(sample.model ?? task.model), reasoning: label(sample.reasoning ?? task.reasoning) });
+        stage, round, role, thread, ...enrich(sample, lines, events), provider: label(task.provider),
+        reasoning: label(sample.reasoning ?? task.reasoning) });
     } catch (error) {
       // Errors from bb may contain raw log content. Expose only the code.
       unavailable.push({ thread, role, reason: error.code ?? 'measurement unavailable' });
@@ -284,11 +353,12 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
   const result = { added, unavailable, history: keep && records.length ? file : null };
   if (input.report) {
     result.skills = records.find(r => r.type === 'skills')?.skills ?? null;
-    const { total, stages, checks } = summarize(records);
-    if (input.show_summary !== false) Object.assign(result, { total, stages, elapsedMs: Date.now() - run });
+    const { turns, end, weekly } = localReport(input, records, { env, read, load, current });
+    const { total, stages, checks } = summarize([...records.filter(r => r.type === 'findings'), ...turns]);
+    if (input.show_summary !== false) Object.assign(result, { total, stages, weekly, elapsedMs: end - run });
     if (input.show_breakdown !== false) {
       result.checks = checks;
-      const turns = records.filter(r => r.type === 'turn');
+      result.compactions = compactionReport(turns, input.rates ?? {});
       const plans = new Map();
       for (const plan of snapshots.flatMap(row => row.plans)) plans.set(planKey(plan) + '/' + plan.object, plan);
       const details = { plans: [...plans.values()], maps: snapshots.flatMap(row => row.maps) };

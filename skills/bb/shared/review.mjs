@@ -7,14 +7,15 @@ export function plan(input) {
 }
 
 export function estimate(turns, rates) {
-  if (!turns.length) return null;
+  if (!turns.length || turns.some(r => r.mixedModels || (r.compactions?.length && !r.model_calls))) return null;
   let usd = 0;
   const prices = new Map();
   for (const { provider, model, tokens } of turns) {
     const key = provider + '/' + model;
     const rate = rates[key];
     const { inputTokens, cachedInputTokens, outputTokens } = tokens ?? {};
-    if (provider !== 'codex' || !rate?.asOf || !rate.source || (rate.currency ?? 'USD') !== 'USD' ||
+    if (provider !== 'codex' || typeof rate?.source !== 'string' || !rate.source.trim() ||
+        typeof rate.asOf !== 'string' || !Number.isFinite(Date.parse(rate.asOf)) || (rate.currency ?? 'USD') !== 'USD' ||
         ![rate.input, rate.cached, rate.output].every(value => Number.isFinite(value) && value >= 0) ||
         ![inputTokens, cachedInputTokens, outputTokens].every(value => Number.isSafeInteger(value) && value >= 0) ||
         cachedInputTokens > inputTokens) return null;
@@ -23,6 +24,30 @@ export function estimate(turns, rates) {
       outputTokens * rate.output) / 1e6;
   }
   return { currency: 'USD', usd, ratesPerMillion: Object.fromEntries(prices) };
+}
+
+export function compactionReport(turns, rates) {
+  return turns.flatMap(row => (row.compactions ?? []).map(({ following, ...compact }) => {
+    const price = tokens => estimate([{ provider: row.provider, model: row.model,
+      mixedModels: row.mixedModels, tokens }], rates)?.usd ?? null;
+    const usage = compact.tokens;
+    const share = usage?.inputTokens ? usage.cachedInputTokens / usage.inputTokens : null;
+    const describe = tokens => ({
+      ...tokens, uncached_input: tokens.inputTokens - tokens.cachedInputTokens,
+      cacheHitPct: tokens.inputTokens ? 100 * tokens.cachedInputTokens / tokens.inputTokens : null,
+      estimatedUsd: price(tokens)
+    });
+    return { role: row.role, stage: row.stage, phase: row.phase, round: row.round, attempt: row.attempt,
+      model: row.model, ...compact, tokens: usage && describe(usage),
+      following: following.map(tokens => {
+        const actual = describe(tokens);
+        const reference = share === null ? null : Math.round(tokens.inputTokens * share);
+        const hypothetical = reference === null ? null : price({ ...tokens, cachedInputTokens: reference });
+        return { ...actual, cacheDeltaPp: share === null || actual.cacheHitPct === null
+          ? null : actual.cacheHitPct - 100 * share,
+          estimatedCacheEffectUsd: hypothetical === null ? null : actual.estimatedUsd - hypothetical };
+      }) };
+  }));
 }
 
 export function statistics(observations, turns, reads = [], rates = {}, changes = [], context = {}) {
@@ -90,11 +115,13 @@ export function statistics(observations, turns, reads = [], rates = {}, changes 
     ? turns.reduce((n, row) => n + row.context_compactions, 0) : null;
   return {
     breakdown: details,
+    compactions: compactionReport(turns, rates),
     observed: { observations: observedCount, turns: turns.length, reads: reads.length },
     estimated: { cost, fix: estimate(turns.filter(row => row.stage === 'fix'), rates),
       usdPerRequired: cost && required.length ? cost.usd / required.length : null },
     calculated: {
-      complexity, compactions,
+      complexity, compactions, model_calls: turns.length && turns.every(r => Number.isSafeInteger(r.model_calls))
+        ? turns.reduce((n, r) => n + r.model_calls, 0) : null,
       required: required.length, overlap, contributions, unionMs, tokens,
       critical: required.filter(group => group.some(row => ['P0', 'P1'].includes(row.severity))).length,
       regressions: Object.values(groups).filter(group => group.some(row => row.history === 'regression')).length,
