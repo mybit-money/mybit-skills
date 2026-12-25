@@ -7,6 +7,7 @@ import { publication, progress, resume, thread } from './recovery.mjs';
 import { reserve, syncLocal } from './archive.mjs';
 import { plan, statistics, experiment, notice, logSummary } from './review.mjs';
 import { reconcile, publicationGate } from './findings.mjs';
+import { autonomy } from './interruptions.mjs';
 
 const input = JSON.parse(readFileSync(0, 'utf8').replace(/^\uFEFF/, ''));
 const commands = {
@@ -61,6 +62,7 @@ const commands = {
   reconcile: () => reconcile(input.rounds, input.ids),
   gate: () => publicationGate(input),
   statistics: () => statistics(input.observations, input.turns, input.reads, input.rates, input.changes, input),
+  autonomy: () => autonomy(input.records),
   experiment,
 };
 if (!Object.hasOwn(commands, input.action)) throw Error('Unknown action');

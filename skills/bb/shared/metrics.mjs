@@ -9,9 +9,11 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { interruptions, lifecycle, taskScope, transition } from './interruptions.mjs';
 
 const counters = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningOutputTokens'];
 const dimensions = ['correctness', 'spec', 'standards', 'lean', 'security', 'performance', 'ui', 'tests'];
+const roles = [...dimensions, 'worker', 'reviewer', 'validator'];
 const entrySkills = ['bb-review', 'bb-orchestrate'];
 const verdicts = ['confirmed', 'false-positive', 'duplicate', 'needs-evidence', 'owner-decision'];
 const integer = n => Number.isSafeInteger(n) && n >= 0;
@@ -39,18 +41,22 @@ function readPage(thread, after) {
 // Keep only lifecycle markers, counters and execution settings. Never persist raw logs.
 export function readEvents(thread, pageFor = readPage) {
   const events = [];
+  const observe = lifecycle();
   let after = 0;
   while (true) {
     const page = pageFor(thread, after);
     for (const event of page) {
+      let row;
       if (event.threadId !== thread || event.seq <= after) throw Error('Invalid bb log sequence');
       after = event.seq;
       if (['client/turn/requested', 'turn/started', 'turn/completed', 'thread/tokenUsage/updated'].includes(event.type)) {
         const { providerThreadId, status, execution, tokenUsage } = event.data ?? {};
-        events.push({ type: event.type, turn: event.scope?.turnId, at: event.createdAt,
+        row = { type: event.type, turn: event.scope?.turnId, at: event.createdAt,
           session: providerThreadId, status, model: execution?.model, reasoning: execution?.reasoningLevel,
-          total: tokenUsage && snapshot(tokenUsage.total) });
+          total: tokenUsage && snapshot(tokenUsage.total) };
+        events.push(row);
       }
+      observe(event, row);
     }
     if (page.length < pageSize) return events;
   }
@@ -77,6 +83,7 @@ export function measure(events, previous = []) {
     return !reset && integer(baseline) && integer(total[k]) ? total[k] - baseline : null;
   });
   return { turn: start.turn, session, status: end.status, start: start.at, end: end.at,
+    retry: start.retry, resumedBy: start.resumedBy, failure: end.failure,
     model: request?.model, reasoning: request?.reasoning, tokens, total };
 }
 
@@ -200,18 +207,24 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
   if (input.enabled === false) return { disabled: true };
   const { run, tasks = [], findings, round, save_history = false } = input;
   const parent = env.BB_THREAD_ID;
+  const settings = input.effectiveConfig?.metrics;
+  if (settings?.enabled === false) return { disabled: true };
+  const keep = save_history && settings?.save_history !== false;
+  if (input.replay && (keep || tasks.length || input.start || findings || input.plans || input.maps))
+    throw Error('Replay requires read-only records');
   if (!/^thr_[a-zA-Z0-9_-]+$/.test(parent) || !integer(run) || typeof save_history !== 'boolean') {
     throw Error('Invalid coordinator, run or history setting');
   }
   const file = join(home, '.bb', 'thread-storage', parent, 'review-metrics', run + '.jsonl');
   const experiments = modes(input.effectiveConfig, input.overrides);
-  const records = save_history
+  const records = keep
     ? (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(s => JSON.parse(s)) : [])
     : [...(input.records ?? [])];
+  if (records.some(r => r.run !== undefined && r.run !== run)) throw Error('Wrong metrics run');
   const added = [], unavailable = [];
   const append = data => {
     const row = { version: 1, project: env.BB_PROJECT_ID, parent, run, ...data };
-    if (save_history) {
+    if (keep) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       appendFileSync(file, JSON.stringify(row) + '\n', { mode: 0o600 });
     }
@@ -219,6 +232,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     added.push(row);
   };
   if (input.start && !records.length) append({ type: 'skills', experiments, skills: skillsVersion(input) });
+  transition(input, records, append, ['coordinator', ...roles], Date.now());
   const saved = records.find(r => r.type === 'skills')?.experiments ?? experiments;
   const snapshots = records.filter(r => r.type === 'evidence').map(r => r.value);
   if (input.plans?.length || input.maps?.length) {
@@ -232,7 +246,8 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     const { thread, stage, round, role, planVersion = 0 } = task;
     if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) || !integer(planVersion) ||
         !['implementation', 'review', 'fix'].includes(stage) ||
-        ![...dimensions, 'worker', 'reviewer', 'validator'].includes(role)) throw Error('Invalid task');
+        !roles.includes(role)) throw Error('Invalid task');
+    const misses = unavailable.length;
     try {
       const previous = records.filter(r => r.thread === thread);
       const sample = measure(load(thread), previous);
@@ -244,7 +259,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
         r.role === role && r.phase === phase).length + 1;
       const { inputTokens: count, cachedInputTokens: cache } = sample.tokens;
       append({ type: 'turn', experiments: saved, planVersion, phase: label(phase), attempt,
-        ready, queue_wait_ms: ready === null ? null : sample.start - ready,
+        ...taskScope(task), ready, queue_wait_ms: ready === null ? null : sample.start - ready,
         wait_reason: task.wait_reason ? label(task.wait_reason) : null,
         dependencies: Array.isArray(task.dependencies) ? task.dependencies.map(label) : null,
         uncached_input: integer(count) && integer(cache) && count >= cache ? count - cache : null,
@@ -253,6 +268,10 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     } catch (error) {
       // Errors from bb may contain raw log content. Expose only the code.
       unavailable.push({ thread, role, reason: error.code ?? 'measurement unavailable' });
+    } finally {
+      if (unavailable.length > misses && records.findLast(r => r.thread === thread && r.role === role &&
+          r.round === round && r.stage === stage && r.planVersion === planVersion)?.type !== 'missing')
+        append({ type: 'missing', thread, role, stage, round, planVersion });
     }
   }
   if (findings) {
@@ -262,7 +281,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     const prev = records.findLast(r => r.type === 'findings' && planKey(r) === planKey(input));
     if (JSON.stringify(prev?.counts) !== JSON.stringify(counts)) append({ type: 'findings', round, planVersion, counts });
   }
-  const result = { added, unavailable, history: save_history && records.length ? file : null };
+  const result = { added, unavailable, history: keep && records.length ? file : null };
   if (input.report) {
     result.skills = records.find(r => r.type === 'skills')?.skills ?? null;
     const { total, stages, checks } = summarize(records);
@@ -274,6 +293,26 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
       for (const plan of snapshots.flatMap(row => row.plans)) plans.set(planKey(plan) + '/' + plan.object, plan);
       const details = { plans: [...plans.values()], maps: snapshots.flatMap(row => row.maps) };
       result.breakdown = breakdown(turns, [], details, rows => estimate(rows, input.rates ?? {}));
+    }
+    if (input.show_summary !== false || input.show_breakdown !== false || input.stop || input.finished) {
+      const finish = records.find(r => r.type === 'finish');
+      const latest = records.reduce((n, r) => Math.max(n, r.end ?? r.at ?? run), run);
+      const until = finish?.at ?? input.end ?? (input.replay ? latest : Date.now());
+      const origin = records.find(r => r.parent)?.parent ?? parent;
+      const prior = records.findLast(r => r.type === 'interruptions');
+      const frozen = finish && prior?.summary.status === 'finished' && prior.summary.complete;
+      const report = frozen ? prior : interruptions(records, run, until, () => {
+        if (!/^thr_[a-zA-Z0-9_-]+$/.test(origin)) throw Error('Invalid coordinator');
+        return load(origin);
+      }, input.incomplete === true || unavailable.length > 0);
+      if (input.show_summary !== false) {
+        result.interruptions = report.summary;
+        if (finish || input.end !== undefined || input.replay) result.elapsedMs = until - run;
+      }
+      if (input.show_breakdown !== false) Object.assign(result, { episodes: report.episodes, failures: report.failures });
+      if (!input.replay && (input.stop || input.finished) && !frozen &&
+          JSON.stringify(prior?.summary) !== JSON.stringify(report.summary))
+        append({ type: 'interruptions', at: until, ...report });
     }
   }
   return result;
