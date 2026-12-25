@@ -155,8 +155,10 @@ test('all flag combinations, V1 and collisions without git', t => {
     const input = { kind: 'metrics', content: {}, stages: [{ start: 0, name: 'review-01' }] };
     assert.equal(!!record(manifest, input, 1), (mask & 3) === 3);
     const report = { ...input, kind: 'report', role: 'spec', content: 'ok' };
+    const summary = { ...report, content: '100 токенов\n{"totalTokens":100,"idleMs":5,"failedTurns":1}' };
+    if (config.metrics.enabled) assert.match(record(manifest, summary, 10000), /_spec.md$/);
+    else assert.throws(() => record(manifest, summary));
     if ((mask & 3) !== 3) {
-      assert.throws(() => record(manifest, { ...report, content: '100 токенов' }));
       assert.throws(() => record(manifest, { kind: 'state', content: { totalTokens: 10 } }));
     }
     record(manifest, report, 2);
@@ -190,6 +192,11 @@ test('local archive retry, split, carryover, regression and reviewed files', t =
   request.candidates.push({ key: 'regression', sources: ['SEC'] });
   assert.deepEqual(syncLocal(repo, settings, request).ids, { ...first.ids, regression: 'SEC-0002' });
   assert.equal(syncLocal(repo, settings, request, [{ ...file, kind: 'metrics' }]).sync, 'FAILED');
+  const report = content => syncLocal(repo, { ...settings, measure: true }, request,
+    [{ ...file, kind: 'report', content, reviewedSha256: createHash('sha256').update(content).digest('hex') }]);
+  assert.equal(report('100 токенов').sync, 'SYNCED');
+  assert.equal(report('# Report\n{"type":"turn","totalTokens":100}').sync, 'FAILED');
+  assert.equal(report('# Report\n{"weekly":{}}').sync, 'FAILED');
 });
 
 test('repeat coverage, history fallback and placeholder decisions', () => {

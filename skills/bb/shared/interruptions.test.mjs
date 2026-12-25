@@ -217,7 +217,7 @@ test('a status check cannot close a manual pause, replay cannot write or resume'
   assert.throws(() => collect({ ...replay, replay: false, finished: true }, opts), /Invalid/);
 });
 
-test('opt-out respects effective settings, in-memory statistics stay out of artifacts', t => {
+test('history opt-out allows Markdown totals but excludes events and individual measurements', t => {
   const home = mkdtempSync(join(tmpdir(), 'bb-private-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const input = { run, stop: { ...point, reason: 'ci' }, report: true, save_history: true };
@@ -235,4 +235,10 @@ test('opt-out respects effective settings, in-memory statistics stay out of arti
     res.failures, JSON.stringify(res.failures)])
     assert.throws(() => record(manifest, { kind: 'state', content }), /Remove interruption/);
   assert.ok(record(manifest, { kind: 'state', content: { failures: ['lint'] } }));
+  const report = value => record(manifest, { kind: 'report', role: 'spec',
+    content: '# Report\n~~~json\n' + JSON.stringify(value, null, 2) + '\n~~~' });
+  assert.ok(report(res.interruptions));
+  for (const detail of [res.failures, res.episodes, res.added, { weekly: {} },
+    { type: 'turn', totalTokens: 100 }, { type: 'provider/error', data: { detail: 'PRIVATE' } }])
+    assert.throws(() => report(detail));
 });

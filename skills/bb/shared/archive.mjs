@@ -1,3 +1,4 @@
+import { checkMetrics } from './artifact-metrics.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
@@ -103,6 +104,7 @@ export function syncLocal(repo, settings, request, files = []) {
             hash(content) !== reviewedSha256 || !settings.history && (kind === 'metrics' || /_metrics/.test(path))) {
           throw Error('Unapproved artifact');
         }
+        checkMetrics(settings, kind, content);
         put(path, content);
       }
       const tree = git(['write-tree']);
