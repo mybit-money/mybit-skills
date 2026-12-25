@@ -92,14 +92,16 @@ function enrich(sample, lines, events) {
 // "last" is a single model call. Subtract the previous turn's final cumulative snapshot.
 export function measure(events, previous = []) {
   const starts = events.filter(e => e.type === 'turn/started');
-  const start = starts.at(-1);
+  return measureTurn(events, previous, starts.at(-1), starts.at(-2));
+}
+
+function measureTurn(events, previous, start, before) {
   if (!start?.turn) return null;
   const end = events.findLast(e => e.type === 'turn/completed' && e.turn === start.turn);
   if (!end || !integer(start.at) || !integer(end.at) || end.at < start.at) return null;
   const request = events.slice(0, events.indexOf(start)).findLast(e => e.type === 'client/turn/requested');
   const usage = turn => events.findLast(e => e.type === 'thread/tokenUsage/updated' && e.turn === turn);
   const last = usage(start.turn);
-  const before = starts.at(-2);
   const base = before && (usage(before.turn) ?? previous.find(r => r.turn === before.turn));
   const session = last?.session ?? start.session;
   const total = snapshot(last?.total);
@@ -315,32 +317,47 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) || !integer(planVersion) ||
         !['implementation', 'review', 'fix'].includes(stage) ||
         !roles.includes(role)) throw Error('Invalid task');
-    const misses = unavailable.length;
+    const missing = (reason, expectedTurn) => {
+      unavailable.push({ thread, role, reason });
+      const latest = records.findLast(r => r.thread === thread && r.role === role &&
+        r.round === round && r.stage === stage && r.planVersion === planVersion &&
+        (expectedTurn ? r.expectedTurn === expectedTurn : !r.expectedTurn));
+      if (latest?.type !== 'missing') append({ type: 'missing', thread, role, stage, round, planVersion, expectedTurn });
+    };
+    let pending;
     try {
       const previous = records.filter(r => r.thread === thread);
+      const seen = new Set(previous.map(r => r.turn).filter(Boolean));
       const events = load(thread);
-      const sample = measure(events, previous);
-      if (!sample) { unavailable.push({ thread, role, reason: 'no completed turn' }); continue; }
-      if (previous.some(r => r.turn === sample.turn)) continue;
-      const phase = task.phase ?? (dimensions.includes(role) ? 'check' : stage === 'review' ? role : stage);
-      const ready = integer(task.ready) && task.ready <= sample.start ? task.ready : null;
-      const attempt = records.filter(r => r.type === 'turn' && planKey(r) === planKey(task) &&
-        r.role === role && r.phase === phase).length + 1;
-      const lines = task.provider === 'codex' ? read(sample.session) : [];
-      sample.model = label(sample.model ?? task.model);
-      append({ type: 'turn', experiments: saved, planVersion, phase: label(phase), attempt,
-        ...taskScope(task), ready, queue_wait_ms: ready === null ? null : sample.start - ready,
-        wait_reason: task.wait_reason ? label(task.wait_reason) : null,
-        dependencies: Array.isArray(task.dependencies) ? task.dependencies.map(label) : null,
-        stage, round, role, thread, ...enrich(sample, lines, events), provider: label(task.provider),
-        reasoning: label(sample.reasoning ?? task.reasoning) });
+      const starts = events.filter(e => e.type === 'turn/started');
+      if (!starts.length) missing('no completed turn');
+      // BB may finish a retry before the coordinator reads the failed attempt.
+      for (const [index, start] of starts.entries()) {
+        if (seen.has(start.turn)) continue;
+        pending = start.turn;
+        const sample = measureTurn(events, previous, start, starts[index - 1]);
+        if (!sample) {
+          missing('no completed turn', start.turn);
+          continue;
+        }
+        if (sample.end < run) continue;
+        seen.add(sample.turn);
+        const phase = task.phase ?? (dimensions.includes(role) ? 'check' : stage === 'review' ? role : stage);
+        const ready = !sample.retry && integer(task.ready) && task.ready <= sample.start ? task.ready : null;
+        const attempt = records.filter(r => r.type === 'turn' && planKey(r) === planKey(task) &&
+          r.role === role && r.phase === phase).length + 1;
+        const lines = task.provider === 'codex' ? read(sample.session) : [];
+        sample.model = label(sample.model ?? task.model);
+        append({ type: 'turn', experiments: saved, planVersion, phase: label(phase), attempt,
+          ...taskScope(task), ready, queue_wait_ms: ready === null ? null : sample.start - ready,
+          wait_reason: task.wait_reason ? label(task.wait_reason) : null,
+          dependencies: Array.isArray(task.dependencies) ? task.dependencies.map(label) : null,
+          stage, round, role, thread, ...enrich(sample, lines, events), provider: label(task.provider),
+          reasoning: label(sample.reasoning ?? task.reasoning) });
+      }
     } catch (error) {
       // Errors from bb may contain raw log content. Expose only the code.
-      unavailable.push({ thread, role, reason: error.code ?? 'measurement unavailable' });
-    } finally {
-      if (unavailable.length > misses && records.findLast(r => r.thread === thread && r.role === role &&
-          r.round === round && r.stage === stage && r.planVersion === planVersion)?.type !== 'missing')
-        append({ type: 'missing', thread, role, stage, round, planVersion });
+      missing(error.code ?? 'measurement unavailable', pending);
     }
   }
   if (findings) {

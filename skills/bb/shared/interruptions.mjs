@@ -93,10 +93,11 @@ export function interruptions(records, run, end, loadParent, incomplete = false)
   let open;
   for (const r of records) {
     const key = [r.thread, r.role, r.stage, r.round, r.planVersion ?? 0].join('/');
-    if (r.type === 'missing') missing.add(key);
+    if (r.type === 'missing') missing.add(r.expectedTurn ? r.thread + '/' + r.expectedTurn : key);
     if (r.type === 'turn' || !r.type) {
       children.set(r.thread + '/' + r.turn, r);
       missing.delete(key);
+      missing.delete(r.thread + '/' + r.turn);
     }
     if (r.type === 'stop') {
       open = { ...context(r), reason: r.reason, start: r.at, end: null, resumedBy: null, idleMs: null };
@@ -130,7 +131,7 @@ export function interruptions(records, run, end, loadParent, incomplete = false)
         const reason = previous.role === 'coordinator' ? previous.failure?.reason : null;
         episodes.push({ start, end: row.start, idleMs, reason: reason ?? 'unknown',
           role: reason ? 'coordinator' : null,
-          resumedBy: row.role === 'coordinator' ? row.resumedBy ?? 'unknown' : row.retry ? 'bb' : 'agent' });
+          resumedBy: row.resumedBy ?? 'unknown' });
       }
     }
     if (!previous || row.end >= previous.end) previous = row;

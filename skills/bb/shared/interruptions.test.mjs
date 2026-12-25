@@ -121,6 +121,41 @@ test('autonomy counts latest outcomes once per run and separates missing coverag
   assert.equal(autonomy([]).percent, null);
 });
 
+test('a child can be resumed by its owner or by an unidentified caller', () => {
+  const parent = log([...turn('a', 1, 200), ...turn('b', 110000, 120000)]);
+  for (const owner of [true, false]) {
+    const child = log(turn('d', 90000, 115000, { owner })
+      .filter(e => owner || e.type !== 'turn/input/accepted'));
+    const data = collect({ run, tasks: [task], report: true, finished: true },
+      { env, load: id => id === task.thread ? child(id) : parent(id) });
+    assert.equal(data.episodes[0].resumedBy, owner ? 'owner' : 'unknown');
+    assert.equal(data.interruptions.autonomous, owner ? false : null);
+  }
+});
+
+test('a retry already completed at collection retains the failed attempt exactly once', () => {
+  const parent = log([...turn('a', 1, 200), ...turn('b', 120000, 121000)]);
+  const child = log([...turn('d', 150, 100000, { policy: true }), ...turn('e', 101000, 119000, { retry: true })]);
+  const data = collect({ run, tasks: [task, task], report: true, finished: true },
+    { env, load: id => id === task.thread ? child(id) : parent(id) });
+  assert.equal(data.interruptions.idleMs, 0);
+  assert.deepEqual(data.failures.map(f => f.reason), ['provider_policy']);
+  assert.equal(data.interruptions.retries, 1);
+  assert.deepEqual(data.added.filter(r => r.type === 'turn').map(r => r.attempt), [1, 2]);
+});
+
+test('another turn cannot fill a known missing completion', () => {
+  const parent = log(turn('a', 1, 200));
+  const { added } = collect({ run, tasks: [task] }, { env, load: log(turn('d', 150, null)) });
+  const child = log(turn('e', 101000, 119000));
+  const data = collect({ run, records: added, tasks: [task], report: true },
+    { env, load: id => id === task.thread ? child(id) : parent(id) });
+  assert.equal(data.interruptions.idleMs, null);
+  const recovered = collect({ run, records: [...added, ...data.added], tasks: [task], report: true },
+    { env, load: id => id === task.thread ? log(turn('d', 150, 100000))(id) : parent(id) });
+  assert.equal(recovered.interruptions.idleMs, 0);
+});
+
 test('a missing child measurement remains unknown until collected and cannot hide idle work', () => {
   const parent = log([...turn('a', 1, 200), ...turn('b', 110000, 120000)]);
   const child = log(turn('d', 150, 115000));
@@ -156,11 +191,14 @@ test('opt-out respects effective settings, in-memory statistics stay out of arti
     { env, home, load: () => assert.fail() });
   assert.deepEqual(disabled, { disabled: true });
   const config = { metrics: { save_history: false }, artifacts: { enabled: true } };
-  const res = collect({ ...input, effectiveConfig: config }, { env, home, load: log(turn('a', 1, 200)) });
+  const res = collect({ ...input, effectiveConfig: config }, { env, home, load: log(turn('a', 1, 200, { policy: true })) });
   assert.equal(res.history, null);
   assert.deepEqual(readdirSync(home), []);
   const manifest = startRun(home, { config, thread: env.BB_THREAD_ID, change: 'test', run });
   assert.equal(record(manifest, { kind: 'metrics', content: res }), null);
-  for (const content of [res.interruptions, res.episodes, res.added])
+  assert.equal(res.failures.length, 1);
+  for (const content of [res.interruptions, res.episodes, res.added, { failures: res.failures },
+    res.failures, JSON.stringify(res.failures)])
     assert.throws(() => record(manifest, { kind: 'state', content }), /Remove interruption/);
+  assert.ok(record(manifest, { kind: 'state', content: { failures: ['lint'] } }));
 });

@@ -57,6 +57,16 @@ export function startRun(root, { config, thread, change, run, overrides, time = 
   return manifest;
 }
 
+// A breakdown may be saved separately, without its summary or field name.
+function containsFailureMetric(value) {
+  if (typeof value === 'string' && /^[\s]*[\[{]/.test(value)) {
+    try { value = JSON.parse(value); } catch { return false; }
+  }
+  if (!value || typeof value !== 'object') return false;
+  if ('role' in value && 'at' in value && 'reason' in value && 'code' in value) return true;
+  return Object.values(value).some(containsFailureMetric);
+}
+
 // Only the coordinator writes the manifest. Each result gets a fresh filename.
 export function record(manifest, input, time = Date.now()) {
   const state = JSON.parse(readFileSync(manifest, 'utf8'));
@@ -73,8 +83,8 @@ export function record(manifest, input, time = Date.now()) {
       /"(?:totalTokens|cachedInputTokens|inputTokens|outputTokens|reasoningOutputTokens|wallMs|agentMs|tokensPerRequired|metrics|peak_context|queue_wait_ms|average_context|model_calls|uncached_input|critical_path|context_compactions|compactions|estimatedAfter|estimatedCacheEffectUsd|revalidation_cost)"\s*:|\d+\s*(?:токен[а-я]*|tokens?\b)/iu.test(JSON.stringify(data))) {
     throw Error('Remove metrics before saving');
   }
-  if (!settings.history && /"(?:interruptions|idleMs|resumedBy|failedTurns|byResume|autonomous)"\s*:|"type"\s*:\s*"(?:interruptions|intervention|stop|resume|finish)"/u.test(
-    typeof data === 'string' ? data : JSON.stringify(data)))
+  if (!settings.history && (containsFailureMetric(data) || /"(?:interruptions|idleMs|resumedBy|failedTurns|byResume|autonomous)"\s*:|"type"\s*:\s*"(?:interruptions|intervention|stop|resume|finish)"/u.test(
+    typeof data === 'string' ? data : JSON.stringify(data))))
     throw Error('Remove interruption metrics before saving');
   const { prefix, iso } = timestamp(time);
   const dir = dirname(manifest);
