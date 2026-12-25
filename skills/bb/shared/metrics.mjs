@@ -10,9 +10,11 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { interruptions, lifecycle, taskScope, transition } from './interruptions.mjs';
 
 const counters = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningOutputTokens'];
 const dimensions = ['correctness', 'spec', 'standards', 'lean', 'security', 'performance', 'ui', 'tests'];
+const roles = [...dimensions, 'worker', 'reviewer', 'validator'];
 const entrySkills = ['bb-review', 'bb-orchestrate'];
 const verdicts = ['confirmed', 'false-positive', 'duplicate', 'needs-evidence', 'owner-decision'];
 const integer = n => Number.isSafeInteger(n) && n >= 0;
@@ -43,10 +45,12 @@ function readPage(thread, after) {
 // Keep only lifecycle markers, counters and execution settings. Never persist raw logs.
 export function readEvents(thread, pageFor = readPage) {
   const events = [];
+  const observe = lifecycle();
   let after = 0;
   while (true) {
     const page = pageFor(thread, after);
     for (const event of page) {
+      let row;
       if (event.threadId !== thread || event.seq <= after) throw Error('Invalid bb log sequence');
       after = event.seq;
       if (['item/started', 'item/completed'].includes(event.type) &&
@@ -55,10 +59,12 @@ export function readEvents(thread, pageFor = readPage) {
       }
       if (['client/turn/requested', 'turn/started', 'turn/completed', 'thread/tokenUsage/updated'].includes(event.type)) {
         const { providerThreadId, status, execution, tokenUsage } = event.data ?? {};
-        events.push({ type: event.type, turn: event.scope?.turnId, at: event.createdAt,
+        row = { type: event.type, turn: event.scope?.turnId, at: event.createdAt,
           session: providerThreadId, status, model: execution?.model, reasoning: execution?.reasoningLevel,
-          total: tokenUsage && snapshot(tokenUsage.total) });
+          total: tokenUsage && snapshot(tokenUsage.total) };
+        events.push(row);
       }
+      observe(event, row);
     }
     if (page.length < pageSize) return events;
   }
@@ -86,14 +92,16 @@ function enrich(sample, lines, events) {
 // "last" is a single model call. Subtract the previous turn's final cumulative snapshot.
 export function measure(events, previous = []) {
   const starts = events.filter(e => e.type === 'turn/started');
-  const start = starts.at(-1);
+  return measureTurn(events, previous, starts.at(-1), starts.at(-2));
+}
+
+function measureTurn(events, previous, start, before) {
   if (!start?.turn) return null;
   const end = events.findLast(e => e.type === 'turn/completed' && e.turn === start.turn);
   if (!end || !integer(start.at) || !integer(end.at) || end.at < start.at) return null;
   const request = events.slice(0, events.indexOf(start)).findLast(e => e.type === 'client/turn/requested');
   const usage = turn => events.findLast(e => e.type === 'thread/tokenUsage/updated' && e.turn === turn);
   const last = usage(start.turn);
-  const before = starts.at(-2);
   const base = before && (usage(before.turn) ?? previous.find(r => r.turn === before.turn));
   const session = last?.session ?? start.session;
   const total = snapshot(last?.total);
@@ -104,6 +112,7 @@ export function measure(events, previous = []) {
     return !reset && integer(baseline) && integer(total[k]) ? total[k] - baseline : null;
   });
   return { turn: start.turn, session, status: end.status, start: start.at, end: end.at,
+    retry: start.retry, resumedBy: start.resumedBy, failure: end.failure,
     model: request?.model, reasoning: request?.reasoning, tokens, total };
 }
 
@@ -268,18 +277,24 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
   if (input.replay && (save_history || tasks.length || input.start || findings || input.plans || input.maps))
     throw Error('Replay requires read-only records');
   const parent = env.BB_THREAD_ID;
+  const settings = input.effectiveConfig?.metrics;
+  if (settings?.enabled === false) return { disabled: true };
+  const keep = save_history && settings?.save_history !== false;
+  if (input.replay && (keep || tasks.length || input.start || findings || input.plans || input.maps))
+    throw Error('Replay requires read-only records');
   if (!/^thr_[a-zA-Z0-9_-]+$/.test(parent) || !integer(run) || typeof save_history !== 'boolean') {
     throw Error('Invalid coordinator, run or history setting');
   }
   const file = join(home, '.bb', 'thread-storage', parent, 'review-metrics', run + '.jsonl');
   const experiments = modes(input.effectiveConfig, input.overrides);
-  const records = save_history
+  const records = keep
     ? (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(s => JSON.parse(s)) : [])
     : [...(input.records ?? [])];
+  if (records.some(r => r.run !== undefined && r.run !== run)) throw Error('Wrong metrics run');
   const added = [], unavailable = [];
   const append = data => {
     const row = { version: 1, project: env.BB_PROJECT_ID, parent, run, ...data };
-    if (save_history) {
+    if (keep) {
       mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       appendFileSync(file, JSON.stringify(row) + '\n', { mode: 0o600 });
     }
@@ -287,6 +302,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     added.push(row);
   };
   if (input.start && !records.length) append({ type: 'skills', experiments, skills: skillsVersion(input) });
+  transition(input, records, append, ['coordinator', ...roles], Date.now());
   const saved = records.find(r => r.type === 'skills')?.experiments ?? experiments;
   const snapshots = records.filter(r => r.type === 'evidence').map(r => r.value);
   if (input.plans?.length || input.maps?.length) {
@@ -300,28 +316,68 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     const { thread, stage, round, role, planVersion = 0 } = task;
     if (!/^thr_[a-zA-Z0-9_-]+$/.test(thread) || !integer(round) || !integer(planVersion) ||
         !['implementation', 'review', 'fix'].includes(stage) ||
-        ![...dimensions, 'worker', 'reviewer', 'validator'].includes(role)) throw Error('Invalid task');
+        !roles.includes(role)) throw Error('Invalid task');
+    const phase = task.phase ?? (dimensions.includes(role) ? 'check' : stage === 'review' ? role : stage);
+    // Reserve a position on first sight, even when BB has not delivered the completion yet.
+    const attempts = new Map(), lastTurn = new Map();
+    const reserve = (owner, id) => {
+      const key = owner + '/' + id;
+      if (!attempts.has(key)) {
+        attempts.set(key, { attempt: attempts.size + 1, prior: lastTurn.get(owner) });
+        lastTurn.set(owner, id);
+      }
+      return attempts.get(key);
+    };
+    for (const row of records) {
+      if (row.role !== role || row.stage !== stage || row.phase !== phase || planKey(row) !== planKey(task)) continue;
+      const id = row.turn ?? row.expectedTurn;
+      if (id) reserve(row.thread, id);
+    }
+    const missing = (reason, expectedTurn) => {
+      unavailable.push({ thread, role, reason });
+      const latest = records.findLast(r => r.thread === thread && r.role === role &&
+        r.round === round && r.stage === stage && r.planVersion === planVersion &&
+        (expectedTurn ? r.expectedTurn === expectedTurn : !r.expectedTurn));
+      if (latest?.type !== 'missing') append({ type: 'missing', thread, role, stage, round, planVersion,
+        expectedTurn, phase: label(phase), attempt: expectedTurn ? reserve(thread, expectedTurn).attempt : undefined });
+    };
+    let pending;
     try {
       const previous = records.filter(r => r.thread === thread);
+      const seen = new Set(previous.map(r => r.turn).filter(Boolean));
       const events = load(thread);
-      const sample = measure(events, previous);
-      if (!sample) { unavailable.push({ thread, role, reason: 'no completed turn' }); continue; }
-      if (previous.some(r => r.turn === sample.turn)) continue;
-      const phase = task.phase ?? (dimensions.includes(role) ? 'check' : stage === 'review' ? role : stage);
-      const ready = integer(task.ready) && task.ready <= sample.start ? task.ready : null;
-      const attempt = records.filter(r => r.type === 'turn' && planKey(r) === planKey(task) &&
-        r.role === role && r.phase === phase).length + 1;
-      const lines = task.provider === 'codex' ? read(sample.session) : [];
-      sample.model = label(sample.model ?? task.model);
-      append({ type: 'turn', experiments: saved, planVersion, phase: label(phase), attempt,
-        ready, queue_wait_ms: ready === null ? null : sample.start - ready,
-        wait_reason: task.wait_reason ? label(task.wait_reason) : null,
-        dependencies: Array.isArray(task.dependencies) ? task.dependencies.map(label) : null,
-        stage, round, role, thread, ...enrich(sample, lines, events), provider: label(task.provider),
-        reasoning: label(sample.reasoning ?? task.reasoning) });
+      const starts = events.filter(e => e.type === 'turn/started');
+      if (!starts.length) missing('no completed turn');
+      // BB may finish a retry before the coordinator reads the failed attempt.
+      for (const [index, start] of starts.entries()) {
+        if (seen.has(start.turn)) continue;
+        pending = start.turn;
+        const sample = measureTurn(events, previous, start, starts[index - 1]);
+        if (!sample) {
+          missing('no completed turn', start.turn);
+          continue;
+        }
+        if (sample.end < run) continue;
+        seen.add(sample.turn);
+        const ready = !sample.retry && integer(task.ready) && task.ready <= sample.start ? task.ready : null;
+        const { attempt, prior } = reserve(thread, sample.turn);
+        let dependencies = Array.isArray(task.dependencies) ? task.dependencies.map(label) : null;
+        if (sample.retry && dependencies) {
+          if (!prior) dependencies = null;
+          else if (!dependencies.includes(prior)) dependencies.push(prior);
+        }
+        const lines = task.provider === 'codex' ? read(sample.session) : [];
+        sample.model = label(sample.model ?? task.model);
+        append({ type: 'turn', experiments: saved, planVersion, phase: label(phase), attempt,
+          ...taskScope(task), ready, queue_wait_ms: ready === null ? null : sample.start - ready,
+          wait_reason: task.wait_reason ? label(task.wait_reason) : null,
+          dependencies,
+          stage, round, role, thread, ...enrich(sample, lines, events), provider: label(task.provider),
+          reasoning: label(sample.reasoning ?? task.reasoning) });
+      }
     } catch (error) {
       // Errors from bb may contain raw log content. Expose only the code.
-      unavailable.push({ thread, role, reason: error.code ?? 'measurement unavailable' });
+      missing(error.code ?? 'measurement unavailable', pending);
     }
   }
   if (findings) {
@@ -331,7 +387,7 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
     const prev = records.findLast(r => r.type === 'findings' && planKey(r) === planKey(input));
     if (JSON.stringify(prev?.counts) !== JSON.stringify(counts)) append({ type: 'findings', round, planVersion, counts });
   }
-  const result = { added, unavailable, history: save_history && records.length ? file : null };
+  const result = { added, unavailable, history: keep && records.length ? file : null };
   if (input.report) {
     result.skills = records.find(r => r.type === 'skills')?.skills ?? null;
     const { turns, end, weekly } = localReport(input, records, { env, read, load, current });
@@ -344,6 +400,26 @@ export function collect(input, { load = readEvents, home = homedir(), env = proc
       for (const plan of snapshots.flatMap(row => row.plans)) plans.set(planKey(plan) + '/' + plan.object, plan);
       const details = { plans: [...plans.values()], maps: snapshots.flatMap(row => row.maps) };
       result.breakdown = breakdown(turns, [], details, rows => estimate(rows, input.rates ?? {}));
+    }
+    if (input.show_summary !== false || input.show_breakdown !== false || input.stop || input.finished) {
+      const finish = records.find(r => r.type === 'finish');
+      const latest = records.reduce((n, r) => Math.max(n, r.end ?? r.at ?? run), run);
+      const until = finish?.at ?? input.end ?? (input.replay ? latest : Date.now());
+      const origin = records.find(r => r.parent)?.parent ?? parent;
+      const prior = records.findLast(r => r.type === 'interruptions');
+      const frozen = finish && prior?.summary.status === 'finished' && prior.summary.complete;
+      const report = frozen ? prior : interruptions(records, run, until, () => {
+        if (!/^thr_[a-zA-Z0-9_-]+$/.test(origin)) throw Error('Invalid coordinator');
+        return load(origin);
+      }, input.incomplete === true || unavailable.length > 0);
+      if (input.show_summary !== false) {
+        result.interruptions = report.summary;
+        if (finish || input.end !== undefined || input.replay) result.elapsedMs = until - run;
+      }
+      if (input.show_breakdown !== false) Object.assign(result, { episodes: report.episodes, failures: report.failures });
+      if (!input.replay && (input.stop || input.finished) && !frozen &&
+          JSON.stringify(prior?.summary) !== JSON.stringify(report.summary))
+        append({ type: 'interruptions', at: until, ...report });
     }
   }
   return result;
