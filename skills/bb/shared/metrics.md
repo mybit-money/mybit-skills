@@ -18,7 +18,7 @@
 {"run":1797613684166,"tasks":[{"stage":"review","round":1,"planVersion":0,"phase":"check","role":"lean","thread":"thr_example","provider":"codex","model":"gpt-6.2-astra","reasoning":"medium","ready":1797613684200,"wait_reason":"slot","dependencies":[]}]}
 ```
 
-- Для worker используй stage и phase implementation с round=0 либо fix с номером исправления от 1. Для stage=review используй round от 1 и роль направления, validator или reviewer. Уточнения остаются в том же раунде. После исправлений начинается следующий.
+- Для worker используй stage и phase implementation с round=0 либо fix с номером исправления от 1. В непрерывном запуске нумеруй каждый вид этапа сквозным счётчиком по правилам [перехода](continuous.md#мерж-и-переход). Для stage=review используй round от 1 и роль направления, validator или reviewer. Уточнения остаются в том же раунде. После исправлений начинается следующий.
 - Для направлений phase=check, для остальных фаз ревью передай prevalidate, validate, prepare, assemble, publish, revalidate или reassemble (сборка после возврата). Совмещённый ход учитывай целиком.
 - ready — время готовности в мс Unix, wait_reason — slot, approval, external или unknown. В dependencies передай ID предшествующих ходов, включая предыдущего владельца занятого слота. Для независимого старта передай [], неизвестные связи опусти.
 - При unavailable проверь завершение треда и повтори измерение один раз до нового поручения. Сохрани список пропусков.

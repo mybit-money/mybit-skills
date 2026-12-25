@@ -1,3 +1,4 @@
+import { groupDecision, nextGroup, saveDebt } from './group.mjs';
 import { modes, advance, selection } from './schedule.mjs';
 import { readFileSync } from 'node:fs';
 import { startRun, record, policy, checkpoint, consent } from './runs.mjs';
@@ -7,6 +8,9 @@ import { reconcile, publicationGate } from './findings.mjs';
 
 const input = JSON.parse(readFileSync(0, 'utf8').replace(/^\uFEFF/, ''));
 const commands = {
+  group: () => groupDecision(input),
+  debt: () => saveDebt(input),
+  next: () => nextGroup(input),
   check: () => ({ ...policy(input.config), experiments: modes(input.config, input.overrides) }),
   consent: () => consent(input),
   schedule: () => {
